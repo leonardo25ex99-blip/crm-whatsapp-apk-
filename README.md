@@ -39,3 +39,21 @@ Abre la carpeta en Android Studio y usa **Build → Build APK(s)**. Necesitas JD
 - Los datos quedan guardados solo en el celular (SQLite). Haz respaldos con Contactos → ⋮ → Exportar CSV.
 - La app abre el chat con el mensaje ya escrito y tú le das enviar. No manda mensajes automáticos, así que no viola las reglas de WhatsApp.
 - Importar CSV acepta las columnas: `nombre, telefono, etapa, etiquetas, valor, notas`.
+
+## Servidor (usuarios y administradores)
+
+La app ahora se conecta a un servidor (carpeta `server/`, Node.js). Ahí se guardan los clientes, usuarios, etapas, plantillas e historial de todo el equipo.
+
+**Roles**
+- **Administrador:** ve a todos los clientes, asigna contactos, edita etapas y plantillas, crea, edita, desactiva y elimina usuarios, y ve el desempeño por agente.
+- **Agente:** solo ve y trabaja los clientes que tiene asignados.
+
+**Publicarlo en Railway (Hobby, unos 5 USD al mes)**
+1. En railway.com: New Project → Deploy from GitHub repo → elige este repositorio.
+2. En el servicio: Settings → Root Directory = `server`. Usa el Dockerfile automáticamente.
+3. Clic derecho en el servicio → Attach Volume → Mount path `/data`. Ahí quedan los datos.
+4. Settings → Networking → Generate Domain. Esa es la dirección del servidor.
+5. Abre la app, escribe esa dirección y el usuario y contraseña que quieras. La primera vez se crea el administrador.
+
+También corre en cualquier VPS con Docker:
+`docker build -t crm server && docker run -d -p 3000:3000 -v crmdata:/data crm`
