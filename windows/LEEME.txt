@@ -1,0 +1,23 @@
+CRM WhatsApp - Servidor para tu PC con Windows
+==============================================
+
+1. Descomprime esta carpeta en un lugar fijo, por ejemplo C:\CRM-WhatsApp-Servidor
+2. Doble clic en INICIAR-CRM.bat
+   - La primera vez instala Node.js y lo necesario, y te pide 3 datos de Meta:
+       * Token de acceso (WA_TOKEN)
+       * Identificador del numero de telefono (WA_PHONE_NUMBER_ID)
+       * Identificador de la cuenta de WhatsApp Business (WA_WABA_ID)
+     Estan en developers.facebook.com -> tu app -> WhatsApp -> Configuracion de la API.
+     Usa un token PERMANENTE (Meta Business -> Configuracion -> Usuarios del sistema).
+     El token temporal deja de funcionar a las 24 horas.
+3. La ventana te muestra:
+   - La direccion para escribir en la app
+   - La URL del webhook y el token de verificacion para pegar en Meta
+     (WhatsApp -> Configuracion -> Webhook, y suscribirte a "messages")
+4. Deja la ventana abierta (puedes minimizarla) y la PC prendida.
+
+Para cambiar los datos de Meta: abre config.env con el Bloc de notas, guarda y reinicia.
+Tus clientes y mensajes se guardan en la carpeta "datos". Respaldala de vez en cuando.
+
+OJO: con el tunel gratis de Cloudflare la direccion cambia cada vez que reinicias.
+Cuando cambie, actualizala en Meta (webhook) y en la app. Siempre queda en DIRECCION.txt.
