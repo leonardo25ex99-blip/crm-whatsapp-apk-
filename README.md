@@ -40,7 +40,7 @@ Abre la carpeta en Android Studio y usa **Build → Build APK(s)**. Necesitas JD
 - La app abre el chat con el mensaje ya escrito y tú le das enviar. No manda mensajes automáticos, así que no viola las reglas de WhatsApp.
 - Importar CSV acepta las columnas: `nombre, telefono, etapa, etiquetas, valor, notas`.
 
-## Usuarios, administradores y celular principal
+## (versión anterior) Usuarios y celular principal
 
 Todo se guarda en el **celular principal** (SQLite), sin servidor de paga.
 

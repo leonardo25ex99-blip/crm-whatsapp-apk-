@@ -26,6 +26,7 @@ data class Contact(
     var unread: Int = 0,
     var lastMsg: String = "",
     var lastMsgAt: Long = 0,
+    var windowOpen: Boolean = false,
     var created: Long = System.currentTimeMillis(),
     var updated: Long = System.currentTimeMillis()
 ) {
@@ -33,6 +34,15 @@ data class Contact(
 }
 
 data class Template(var id: Long = 0, var title: String = "", var body: String = "")
+
+/** Mensaje de WhatsApp. dir: "in" (del cliente) u "out" (nuestro). status: sent, delivered, read, failed, received */
+data class Msg(
+    val id: Long, val contactId: Long, val dir: String, val type: String, val text: String,
+    val mediaId: String, val mime: String, val status: String, val error: String, val ts: Long, val userName: String
+)
+
+/** Plantilla aprobada por Meta (para escribir después de 24 h). */
+data class WaTemplate(val name: String, val language: String, val body: String, val params: Int, val usable: Boolean)
 
 data class LogEntry(val id: Long, val contactId: Long, val ts: Long, val kind: String, val text: String, val userName: String)
 
@@ -419,24 +429,18 @@ object Local {
         return firstAdmin
     }
 
+    /** CSV con los clientes guardados en este celular (versión sin servidor), para pasarlos al servidor. */
+    fun exportLocal(ctx: Context): String? {
+        val list = try { allContacts(ctx) } catch (e: Exception) { return null }
+        if (list.isEmpty()) return null
+        return Csv.export(list, stages(ctx))
+    }
+
     fun findForChat(ctx: Context, phone: String, name: String): Contact? {
         val dp = digits(phone)
         val all = allContacts(ctx)
         return (if (dp.length >= 8) all.firstOrNull { digits(it.phone).length >= 8 && digits(it.phone).takeLast(10) == dp.takeLast(10) } else null)
             ?: all.firstOrNull { it.name.equals(name, true) }
-    }
-
-    /** Contesta desde el CRM usando la respuesta rápida de la notificación de WhatsApp. */
-    fun reply(ctx: Context, contactId: Long, text: String) {
-        val me = current(ctx)
-        visible(ctx, contactId)
-        val t = text.trim()
-        if (t.isEmpty()) fail("Escribe un mensaje.")
-        if (!WaListener.reply(ctx, contactId, t))
-            fail("No puedo contestar este chat desde aquí (el aviso de WhatsApp ya no está). Ábrelo con el botón 💬.", 409)
-        insertLog(ctx, contactId, me.id, "enviado", t.take(2000))
-        db(ctx).execSQL("UPDATE contacts SET unread=0, last_msg=?, last_msg_at=?, updated=? WHERE id=?",
-            arrayOf<Any>("Tú: " + t.take(290), now(), now(), contactId))
     }
 
     /**
@@ -536,6 +540,7 @@ object Store {
     var templates: List<Template> = emptyList()
     var users: List<User> = emptyList()
     var loaded = false
+    var waReady = true
     val logs = HashMap<Long, List<LogEntry>>()
 
     val isAdmin: Boolean get() = me?.isAdmin == true
@@ -549,7 +554,8 @@ object Store {
         me = m; stages = st; contacts = cs; templates = ts; users = us
         loaded = true
         val now = System.currentTimeMillis()
-        Reminders.sync(ctx, if (Api.isClient(ctx)) cs.filter { it.ownerId == m.id && it.followup > now } else Local.pendingFollowups(ctx))
+        try { waReady = Api.waReady(ctx) } catch (e: Exception) { }
+        Reminders.sync(ctx, cs.filter { it.ownerId == m.id && it.followup > now })
     }
 
     fun clear() {

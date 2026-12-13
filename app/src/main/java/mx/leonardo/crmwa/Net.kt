@@ -30,11 +30,17 @@ object Json {
         value = o.optDouble("value", 0.0), followup = o.optLong("followup"),
         ownerId = o.optLong("ownerId"), ownerName = o.optString("ownerName"),
         unread = o.optInt("unread"), lastMsg = o.optString("lastMsg"), lastMsgAt = o.optLong("lastMsgAt"),
+        windowOpen = o.optBoolean("windowOpen"),
         created = o.optLong("created", System.currentTimeMillis()), updated = o.optLong("updated", System.currentTimeMillis())
     )
 
     fun log(l: LogEntry): JSONObject = JSONObject().put("id", l.id).put("contactId", l.contactId).put("ts", l.ts).put("kind", l.kind).put("text", l.text).put("userName", l.userName)
     fun log(o: JSONObject) = LogEntry(o.getLong("id"), o.optLong("contactId"), o.optLong("ts"), o.optString("kind"), o.optString("text"), o.optString("userName"))
+
+    fun msg(o: JSONObject) = Msg(
+        o.getLong("id"), o.optLong("contactId"), o.optString("dir"), o.optString("type", "text"), o.optString("text"),
+        o.optString("mediaId"), o.optString("mime"), o.optString("status"), o.optString("error"), o.optLong("ts"), o.optString("userName")
+    )
 
     fun <T> array(list: List<T>, f: (T) -> JSONObject): JSONArray = JSONArray().also { a -> list.forEach { a.put(f(it)) } }
     inline fun <T> list(a: JSONArray, f: (JSONObject) -> T): List<T> = (0 until a.length()).map { f(a.getJSONObject(it)) }
@@ -73,7 +79,7 @@ object Remote {
         } catch (e: ApiError) {
             throw e
         } catch (e: IOException) {
-            throw ApiError("No se encontró el celular principal. Revisa que estén en la misma red WiFi y que el servidor esté encendido.", 0)
+            throw ApiError("Sin conexión con el servidor. Revisa tu internet.", 0)
         } finally {
             con.disconnect()
         }
@@ -117,7 +123,38 @@ object Remote {
     }
     fun deleteContact(ctx: Context, id: Long) { call(ctx, "DELETE", "/api/contacts/$id") }
     fun markRead(ctx: Context, id: Long) { call(ctx, "POST", "/api/contacts/$id/read", JSONObject()) }
-    fun reply(ctx: Context, id: Long, text: String) { call(ctx, "POST", "/api/contacts/$id/reply", JSONObject().put("text", text)) }
+    // ---------- WhatsApp ----------
+    fun waReady(ctx: Context): Boolean = obj(ctx, "GET", "/api/wa/status").optBoolean("ready")
+    fun messages(ctx: Context, id: Long, after: Long) = Json.list(arr(ctx, "/api/contacts/$id/messages?after=$after")) { Json.msg(it) }
+    fun sendText(ctx: Context, id: Long, text: String) = Json.msg(obj(ctx, "POST", "/api/contacts/$id/messages", JSONObject().put("text", text)))
+    fun waTemplates(ctx: Context) = Json.list(arr(ctx, "/api/wa/templates")) {
+        WaTemplate(it.optString("name"), it.optString("language"), it.optString("body"), it.optInt("params"), it.optBoolean("usable", true))
+    }
+    fun sendWaTemplate(ctx: Context, id: Long, t: WaTemplate, params: List<String>): Msg {
+        val b = JSONObject().put("name", t.name).put("language", t.language).put("body", t.body).put("params", JSONArray(params))
+        return Json.msg(obj(ctx, "POST", "/api/contacts/$id/wa-template", b))
+    }
+    fun leadOwner(ctx: Context): Long = obj(ctx, "GET", "/api/settings").optLong("leadOwner")
+    fun setLeadOwner(ctx: Context, v: Long) { call(ctx, "PUT", "/api/settings", JSONObject().put("leadOwner", v)) }
+
+    /** Descarga una foto, audio o documento recibido. */
+    fun media(ctx: Context, mediaId: String): ByteArray {
+        val base = Prefs.server(ctx).trim().trimEnd('/')
+        val con = URL("$base/api/media/" + java.net.URLEncoder.encode(mediaId, "UTF-8")).openConnection() as HttpURLConnection
+        try {
+            con.connectTimeout = 10000; con.readTimeout = 60000
+            con.setRequestProperty("Authorization", "Bearer " + Prefs.token(ctx))
+            val code = con.responseCode
+            if (code !in 200..299) {
+                val t = con.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                val msg = try { JSONObject(t).optString("error") } catch (e: Exception) { "" }
+                throw ApiError(msg.ifBlank { "No se pudo descargar ($code)" }, code)
+            }
+            return con.inputStream.use { it.readBytes() }
+        } catch (e: IOException) {
+            throw ApiError("Sin conexión con el servidor.", 0)
+        } finally { con.disconnect() }
+    }
 
     fun logs(ctx: Context, contactId: Long) = Json.list(arr(ctx, "/api/contacts/$contactId/logs")) { Json.log(it) }
     fun addLog(ctx: Context, contactId: Long, kind: String, text: String) {
@@ -138,7 +175,8 @@ object Remote {
  * en modo "cliente" se piden al celular principal por la red.
  */
 object Api {
-    fun isClient(ctx: Context) = Prefs.mode(ctx) == "client"
+    /** Esta versión siempre trabaja con el servidor (API oficial de WhatsApp). */
+    fun isClient(ctx: Context) = true
 
     fun needsSetup(ctx: Context) = if (isClient(ctx)) Remote.needsSetup(ctx) else Local.needsSetup(ctx)
     fun setup(ctx: Context, name: String, username: String, password: String) = Local.setup(ctx, name, username, password)
@@ -157,7 +195,14 @@ object Api {
 
     fun contacts(ctx: Context) = if (isClient(ctx)) Remote.contacts(ctx) else Local.contacts(ctx)
     fun saveContact(ctx: Context, c: Contact, logText: String? = null) = if (isClient(ctx)) Remote.saveContact(ctx, c, logText) else Local.saveContact(ctx, c, logText)
-    fun reply(ctx: Context, id: Long, text: String) = if (isClient(ctx)) Remote.reply(ctx, id, text) else Local.reply(ctx, id, text)
+    fun waReady(ctx: Context) = Remote.waReady(ctx)
+    fun messages(ctx: Context, id: Long, after: Long) = Remote.messages(ctx, id, after)
+    fun sendText(ctx: Context, id: Long, text: String) = Remote.sendText(ctx, id, text)
+    fun waTemplates(ctx: Context) = Remote.waTemplates(ctx)
+    fun sendWaTemplate(ctx: Context, id: Long, t: WaTemplate, params: List<String>) = Remote.sendWaTemplate(ctx, id, t, params)
+    fun media(ctx: Context, mediaId: String) = Remote.media(ctx, mediaId)
+    fun leadOwner(ctx: Context) = Remote.leadOwner(ctx)
+    fun setLeadOwner(ctx: Context, v: Long) = Remote.setLeadOwner(ctx, v)
     fun markRead(ctx: Context, id: Long) = if (isClient(ctx)) Remote.markRead(ctx, id) else Local.markRead(ctx, id)
     fun deleteContact(ctx: Context, id: Long) = if (isClient(ctx)) Remote.deleteContact(ctx, id) else Local.deleteContact(ctx, id)
 

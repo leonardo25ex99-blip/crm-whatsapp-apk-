@@ -65,6 +65,8 @@ class MainActivity : Activity() {
 
     private var tab = 0
     private var detailId = -1L
+    private var chatId = -1L
+    private var chatPrefill = ""
     private var teamOpen = false
     private var search = ""
     private var tagFilter: String? = null
@@ -74,10 +76,6 @@ class MainActivity : Activity() {
     private var pendingIntent: Intent? = null
 
     // Difusión (envío uno por uno)
-    private var bcQueue = listOf<Long>()
-    private var bcTemplate: Template? = null
-    private var bcIndex = 0
-    private var bcAwaiting = false
 
     private val loggedIn get() = Prefs.token(this).isNotEmpty()
     private val isAdmin get() = Store.isAdmin
@@ -131,7 +129,7 @@ class MainActivity : Activity() {
             val item = vbox().apply {
                 gravity = Gravity.CENTER
                 isClickable = true
-                setOnClickListener { detailId = -1; teamOpen = false; tab = i; render() }
+                setOnClickListener { detailId = -1; chatId = -1; teamOpen = false; tab = i; render() }
             }
             item.addView(tv(ICONS[i], 18f, C.MUTED).apply { gravity = Gravity.CENTER })
             item.addView(tv(name, 10f, C.MUTED).apply { gravity = Gravity.CENTER; setSingleLine() })
@@ -146,8 +144,9 @@ class MainActivity : Activity() {
         ) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
 
         pendingIntent = intent
-        if (!Api.isClient(this) && Prefs.serverOn(this) && !ServerService.running) {
-            try { ServerService.start(this) } catch (e: Exception) {}
+        if (Prefs.mode(this) == "local") {
+            // Venía de la versión sin servidor: se cierra esa sesión
+            Prefs.setMode(this, "client"); Prefs.setToken(this, "")
         }
         render()
         if (loggedIn) refresh()
@@ -159,36 +158,25 @@ class MainActivity : Activity() {
         if (Store.loaded) processPending()
     }
 
-    // Mensajes nuevos en tiempo real: aviso del lector de notificaciones + revisión periódica
-    private val newMsgReceiver = object : android.content.BroadcastReceiver() {
-        override fun onReceive(c: Context?, i: Intent?) { quietRefresh() }
-    }
+    // Revisión periódica de mensajes nuevos
     private val poller = object : Runnable {
         override fun run() {
-            quietRefresh()
-            content.postDelayed(this, if (Api.isClient(this@MainActivity)) 8_000L else 20_000L)
+            if (chatId > 0) pollChat() else quietRefresh()
+            content.postDelayed(this, if (chatId > 0) 3_000L else 7_000L)
         }
     }
 
     override fun onPause() {
         super.onPause()
-        try { unregisterReceiver(newMsgReceiver) } catch (e: Exception) {}
         content.removeCallbacks(poller)
+        stopAudio()
     }
 
     override fun onResume() {
         super.onResume()
-        val f = android.content.IntentFilter(WaListener.ACTION_NEW)
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(newMsgReceiver, f, Context.RECEIVER_NOT_EXPORTED)
-        else registerReceiver(newMsgReceiver, f)
         content.removeCallbacks(poller)
-        content.postDelayed(poller, 8_000L)
-        if (bcAwaiting) {
-            bcAwaiting = false
-            content.postDelayed({ nextBroadcast() }, 350)
-        } else if (loggedIn && Store.loaded && System.currentTimeMillis() - lastRefresh > 30_000) {
-            refresh()
-        }
+        content.postDelayed(poller, 3_000L)
+        if (loggedIn && Store.loaded && System.currentTimeMillis() - lastRefresh > 30_000) refresh()
     }
 
     override fun onDestroy() {
@@ -199,14 +187,18 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
-            detailId >= 0 || teamOpen -> goBack()
+            chatId > 0 || detailId >= 0 || teamOpen -> goBack()
             tab != 0 && loggedIn -> { tab = 0; render() }
             else -> super.onBackPressed()
         }
     }
 
     private fun goBack() {
-        if (detailId >= 0) detailId = -1 else teamOpen = false
+        when {
+            chatId > 0 -> { chatId = -1; stopAudio() }
+            detailId >= 0 -> detailId = -1
+            else -> teamOpen = false
+        }
         render()
     }
 
@@ -262,7 +254,7 @@ class MainActivity : Activity() {
 
     /** Recarga sin mensajes de error; solo redibuja si algo cambió. */
     private fun quietRefresh() {
-        if (!loggedIn || !Store.loaded || quietBusy || bcTemplate != null) return
+        if (!loggedIn || !Store.loaded || quietBusy || bcRunning) return
         quietBusy = true
         val before = Store.signature()
         val d = detailId
@@ -294,7 +286,7 @@ class MainActivity : Activity() {
         Prefs.setToken(this, "")
         Store.clear()
         if (Api.isClient(this)) Reminders.clearAll(this)
-        detailId = -1; teamOpen = false; tab = 0; ownerFilter = null; tagFilter = null; search = ""
+        detailId = -1; chatId = -1; teamOpen = false; tab = 0; ownerFilter = null; tagFilter = null; search = ""
         render()
     }
 
@@ -359,6 +351,7 @@ class MainActivity : Activity() {
                 setTextColor(color); typeface = if (i == tab) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             }
         }
+        if (chatId > 0) { showChat(chatId); return }
         if (detailId >= 0) { showDetail(detailId); return }
         if (teamOpen) { showTeam(); return }
         when (tab) {
@@ -431,39 +424,31 @@ class MainActivity : Activity() {
     // =========================================================
     private fun showLogin() {
         setHeader("CRM WhatsApp")
-        val client = Api.isClient(this)
         val (_, box) = scrollPage()
-        box.addView(tv(if (client) "📲" else "💬", 54f).apply { gravity = Gravity.CENTER; setPadding(0, dp(24), 0, 0) }, lp(MATCH, WRAP))
-        box.addView(tv(if (client) "Conectarte al celular principal" else "Entra a tu CRM", 22f, C.TEXT, true).apply { gravity = Gravity.CENTER }, lp(MATCH, WRAP))
-        val hint = when {
-            client -> "Pide al administrador la dirección que aparece en su celular (Resumen → ⚙ → Compartir con mi equipo). Deben estar en la misma red WiFi o en su hotspot."
-            Local.hasUsers(this) -> "Escribe tu usuario y PIN."
-            else -> "Primera vez: escribe el usuario y PIN que quieras. Quedarás como administrador."
-        }
-        box.addView(tv(hint, 14f, C.MUTED).apply {
+        box.addView(tv("💬", 54f).apply { gravity = Gravity.CENTER; setPadding(0, dp(24), 0, 0) }, lp(MATCH, WRAP))
+        box.addView(tv("Entra a tu CRM", 22f, C.TEXT, true).apply { gravity = Gravity.CENTER }, lp(MATCH, WRAP))
+        box.addView(tv("Escribe la dirección de tu servidor, tu usuario y tu contraseña. La primera vez, el usuario que escribas queda como administrador.", 14f, C.MUTED).apply {
             gravity = Gravity.CENTER; setPadding(dp(16), dp(6), dp(16), dp(16))
         }, lp(MATCH, WRAP))
 
         val cv = card()
-        val server = input("Ej. 192.168.1.50:8080", Prefs.server(this).removePrefix("http://"),
+        val saved = Prefs.server(this)
+        val server = input("ej. micrm.up.railway.app", if (saved.startsWith("http")) saved.removePrefix("https://") else "",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         val user = input("Usuario", Prefs.lastUser(this), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
-        val pass = input("PIN o contraseña", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
-        if (client) { cv.addView(tv("Dirección del celular principal", 12f, C.MUTED)); cv.addView(server) }
+        val pass = input("Contraseña", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        cv.addView(tv("Servidor", 12f, C.MUTED)); cv.addView(server)
         cv.addView(tv("Usuario", 12f, C.MUTED).apply { setPadding(0, dp(8), 0, 0) }); cv.addView(user)
-        cv.addView(tv("PIN", 12f, C.MUTED).apply { setPadding(0, dp(8), 0, 0) }); cv.addView(pass)
+        cv.addView(tv("Contraseña", 12f, C.MUTED).apply { setPadding(0, dp(8), 0, 0) }); cv.addView(pass)
         val enter = btn("Entrar", C.GREEN) {
+            var url = server.text.toString().trim().trimEnd('/')
             val u = user.text.toString().trim().lowercase()
             val p = pass.text.toString()
-            if (client) {
-                var url = server.text.toString().trim().trimEnd('/')
-                if (url.isEmpty()) { server.error = "Escribe la dirección"; return@btn }
-                if (!url.startsWith("http://") && !url.startsWith("https://")) url = "http://$url"
-                if (!url.substringAfter("://").contains(':')) url += ":${CrmServer.PORT}"
-                Prefs.setServer(this, url)
-            }
+            if (url.isEmpty()) { server.error = "Escribe la dirección"; return@btn }
+            if (!url.startsWith("http://") && !url.startsWith("https://")) url = "https://$url"
             if (u.isEmpty()) { user.error = "Escribe tu usuario"; return@btn }
-            if (p.isEmpty()) { pass.error = "Escribe tu PIN"; return@btn }
+            if (p.isEmpty()) { pass.error = "Escribe tu contraseña"; return@btn }
+            Prefs.setServer(this, url)
             task({ Api.needsSetup(app) }) { needs ->
                 if (needs) firstAdmin(u, p) else doLogin(u, p)
             }
@@ -471,19 +456,22 @@ class MainActivity : Activity() {
         cv.addView(enter, lp(MATCH, WRAP).margins(t = dp(16)))
         box.addView(cv, lp(MATCH, WRAP))
 
-        val switch = tv(
-            if (client) "← Usar el CRM guardado en este celular" else "¿El CRM está en el celular de tu jefe? Conéctate a él →",
-            14f, C.TEAL, true
-        ).apply {
-            gravity = Gravity.CENTER; setPadding(dp(12), dp(20), dp(12), dp(12))
-            setOnClickListener {
-                Prefs.setMode(this@MainActivity, if (client) "local" else "client")
-                Prefs.setToken(this@MainActivity, "")
-                render()
-            }
+        // Clientes de la versión sin servidor: se pueden exportar para importarlos en el servidor
+        val old = try { Local.exportLocal(this) } catch (e: Exception) { null }
+        if (old != null) {
+            box.addView(tv("📦 Este celular tiene clientes de la versión anterior. Guárdalos en un archivo y luego impórtalos en Contactos → ⋮ → Importar CSV.", 13f, C.MUTED).apply {
+                setPadding(dp(8), dp(20), dp(8), dp(6))
+            })
+            box.addView(btn("Exportar clientes anteriores", C.COLUMN, C.TEAL) {
+                pendingExport = old
+                val i = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("text/csv").putExtra(Intent.EXTRA_TITLE, "clientes_anteriores.csv")
+                try { startActivityForResult(i, REQ_EXPORT) } catch (e: Exception) { toast("No se pudo exportar") }
+            }, lp(MATCH, WRAP))
         }
-        box.addView(switch, lp(MATCH, WRAP))
     }
+
+    private var pendingExport: String? = null
 
     private fun doLogin(u: String, p: String) {
         task({ Api.login(app, u, p); Store.reload(app); lastRefresh = System.currentTimeMillis() }) {
@@ -494,9 +482,9 @@ class MainActivity : Activity() {
     }
 
     private fun firstAdmin(u: String, p: String) {
-        if (p.length < 4) { toast("El PIN debe tener al menos 4 caracteres"); return }
+        if (p.length < 6) { toast("La contraseña debe tener al menos 6 caracteres"); return }
         val box = vbox().apply { setPadding(dp(20), dp(8), dp(20), 0) }
-        box.addView(tv("Vamos a crear el administrador con el usuario \"$u\" y el PIN que escribiste. Si ya tenías clientes guardados, quedan a tu nombre.", 14f, C.MUTED))
+        box.addView(tv("Este servidor es nuevo. Vamos a crear el administrador con el usuario \"$u\" y la contraseña que escribiste.", 14f, C.MUTED))
         val name = input("Tu nombre", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS)
         box.addView(name)
         AlertDialog.Builder(this).setTitle("Crear administrador").setView(box)
@@ -513,45 +501,11 @@ class MainActivity : Activity() {
     private fun showLoading() {
         setHeader("CRM WhatsApp")
         val box = vbox().apply { gravity = Gravity.CENTER; setPadding(dp(24), dp(24), dp(24), dp(24)) }
-        val client = Api.isClient(this)
-        box.addView(tv(if (client) "Conectando con el celular principal…" else "Cargando…", 16f, C.MUTED).apply { gravity = Gravity.CENTER })
-        if (client) box.addView(tv(Prefs.server(this), 12f, C.MUTED).apply { gravity = Gravity.CENTER; setPadding(0, dp(6), 0, dp(20)) })
+        box.addView(tv("Conectando con el servidor…", 16f, C.MUTED).apply { gravity = Gravity.CENTER })
+        box.addView(tv(Prefs.server(this), 12f, C.MUTED).apply { gravity = Gravity.CENTER; setPadding(0, dp(6), 0, dp(20)) })
         box.addView(btn("Reintentar", C.TEAL) { refresh() }, lp(WRAP, WRAP).margins(t = dp(12)))
         box.addView(btn("Cerrar sesión", C.COLUMN, C.TEAL) { logout() }, lp(WRAP, WRAP).margins(t = dp(10)))
         content.addView(box, FrameLayout.LayoutParams(MATCH, MATCH))
-    }
-
-    // =========================================================
-    // Compartir con el equipo (este celular como servidor)
-    // =========================================================
-    private fun shareDialog() {
-        val box = vbox().apply { setPadding(dp(20), dp(8), dp(20), 0) }
-        val on = ServerService.running
-        val ips = CrmServer.addresses()
-        box.addView(tv(if (on) "🟢 Encendido" else "⚪ Apagado", 16f, if (on) C.GREEN else C.MUTED, true))
-        if (ServerService.lastError.isNotEmpty() && !on) box.addView(tv(ServerService.lastError, 12f, C.RED))
-        box.addView(tv("Los agentes instalan esta misma app, tocan \"Conéctate a él\" y escriben esta dirección:", 13f, C.MUTED).apply { setPadding(0, dp(8), 0, dp(4)) })
-        if (ips.isEmpty()) box.addView(tv("Sin red: conéctate a un WiFi o enciende tu hotspot.", 14f, C.RED, true))
-        ips.forEach { box.addView(tv("$it:${CrmServer.PORT}", 20f, C.TEXT, true).apply { setTextIsSelectable(true) }) }
-        box.addView(tv("• Funciona en la misma red WiFi o si se conectan al hotspot de este celular.\n• Deja este celular con la app abierta o en segundo plano, cargando y con datos.\n• Si la dirección cambia, compártela de nuevo.", 12f, C.MUTED).apply { setPadding(0, dp(10), 0, 0) })
-        val b = AlertDialog.Builder(this).setTitle("📡 Compartir con mi equipo").setView(ScrollView(this).apply { addView(box) })
-            .setNegativeButton("Cerrar", null)
-        if (on) {
-            b.setPositiveButton("Apagar") { _, _ ->
-                Prefs.setServerOn(this, false); ServerService.stop(this); toast("Servidor apagado")
-            }
-            if (ips.isNotEmpty()) b.setNeutralButton("Enviar dirección") { _, _ ->
-                val msg = "Para entrar al CRM:\n1. Instala la app CRM WhatsApp\n2. Toca \"Conéctate a él\"\n3. Escribe: ${ips.first()}:${CrmServer.PORT}\n4. Entra con tu usuario y PIN\n\n(Debes estar en el mismo WiFi que el celular principal)"
-                startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, msg), "Enviar dirección"))
-            }
-        } else {
-            b.setPositiveButton("Encender") { _, _ ->
-                Prefs.setServerOn(this, true)
-                try { ServerService.start(this) } catch (e: Exception) { toast("No se pudo encender: ${e.message}") }
-                content.postDelayed({ shareDialog() }, 900)
-            }
-        }
-        b.show()
     }
 
     // =========================================================
@@ -564,19 +518,10 @@ class MainActivity : Activity() {
         val (_, box) = scrollPage()
         wrapChips?.let { box.addView(it, lp(MATCH, WRAP).margins(b = dp(8))) }
 
-        if (Api.isClient(this)) {
-            box.addView(tv("Los mensajes los recibe el celular principal y aparecen aquí solos.", 12f, C.MUTED).apply {
-                setPadding(dp(4), 0, dp(4), dp(8))
-            })
-        } else if (!WaListener.isEnabled(this)) {
+        if (!Store.waReady) {
             val cv = card()
-            cv.addView(tv("📩 Activa la recepción de mensajes", 16f, C.TEXT, true))
-            cv.addView(tv("Para que los mensajes de WhatsApp lleguen aquí en tiempo real, permite que la app lea las notificaciones de WhatsApp.", 14f, C.MUTED).apply { setPadding(0, dp(6), 0, dp(6)) })
-            cv.addView(tv("Si Android dice \"Configuración restringida\": ve a Ajustes → Apps → CRM WhatsApp → ⋮ (arriba) → Permitir configuración restringida, y vuelve a intentar.", 12f, C.ORANGE).apply { setPadding(0, 0, 0, dp(8)) })
-            cv.addView(btn("Activar ahora", C.GREEN) {
-                try { startActivity(Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")) }
-                catch (e: Exception) { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) }
-            }, lp(MATCH, WRAP))
+            cv.addView(tv("⚠ WhatsApp no está conectado", 16f, C.ORANGE, true))
+            cv.addView(tv("Falta poner en el servidor los datos de la API de WhatsApp (WA_TOKEN y WA_PHONE_NUMBER_ID). Mientras tanto puedes usar el CRM, pero no llegan ni salen mensajes.", 13f, C.MUTED).apply { setPadding(0, dp(6), 0, 0) })
             box.addView(cv, lp(MATCH, WRAP).margins(b = dp(10)))
         }
 
@@ -584,7 +529,7 @@ class MainActivity : Activity() {
         val unreadTotal = chats.sumOf { it.unread }
         if (unreadTotal > 0) box.addView(tv("$unreadTotal mensaje(s) sin leer", 13f, C.TEAL, true).apply { setPadding(dp(4), 0, 0, dp(6)) })
         if (chats.isEmpty()) {
-            box.addView(tv("Aún no llegan mensajes.\n\nCuando alguien te escriba por WhatsApp aparecerá aquí al instante. Si es nuevo, se agrega solo como cliente en la primera etapa del embudo.", 15f, C.MUTED).apply {
+            box.addView(tv("Aún no llegan mensajes.\n\nCuando alguien le escriba a tu número de WhatsApp aparecerá aquí en segundos. Si es nuevo, se agrega solo como cliente en la primera etapa del embudo.", 15f, C.MUTED).apply {
                 gravity = Gravity.CENTER; setPadding(dp(16), dp(40), dp(16), 0)
             })
         }
@@ -593,7 +538,7 @@ class MainActivity : Activity() {
             val row = hbox().apply {
                 background = rounded(C.WHITE, dpf(12))
                 setPadding(dp(12), dp(10), dp(10), dp(10))
-                setOnClickListener { openDetail(c.id) }
+                setOnClickListener { openChat(c.id) }
             }
             val st = stages[c.stageId]
             val initial = c.name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
@@ -618,15 +563,290 @@ class MainActivity : Activity() {
             val meta = (st?.name ?: "") + if (isAdmin && c.ownerName.isNotEmpty()) "  ·  👤 ${c.ownerName}" else ""
             mid.addView(tv(meta, 11f, C.MUTED))
             row.addView(mid, lp(0, WRAP, 1f))
-            row.addView(tv("💬", 22f).apply {
+            row.addView(tv("ⓘ", 20f, C.MUTED).apply {
                 setPadding(dp(10), dp(4), dp(2), dp(4))
-                setOnClickListener {
-                    Wa.open(this@MainActivity, c.phone, null)
-                    exec.execute { try { Api.markRead(app, c.id) } catch (e: Exception) {} }
-                }
+                setOnClickListener { openDetail(c.id) }
             })
             box.addView(row, lp(MATCH, WRAP).margins(b = dp(6)))
         }
+    }
+
+    // =========================================================
+    // Chat (API oficial de WhatsApp)
+    // =========================================================
+    private var chatBox: LinearLayout? = null
+    private var chatScroll: ScrollView? = null
+    private var chatLastId = 0L
+    private var chatBusy = false
+    private var player: android.media.MediaPlayer? = null
+    private val chatMsgs = mutableListOf<Msg>()
+
+    private fun openChat(id: Long, prefill: String = "") {
+        if (Store.contact(id) == null) return
+        teamOpen = false
+        chatId = id
+        chatPrefill = prefill
+        chatMsgs.clear(); chatLastId = 0
+        render()
+        task({
+            val list = Api.messages(app, id, 0)
+            if ((Store.contact(id)?.unread ?: 0) > 0) { Api.markRead(app, id); Store.reload(app) }
+            list
+        }) { list ->
+            if (chatId != id) return@task
+            chatMsgs.clear(); chatMsgs.addAll(list)
+            chatLastId = list.lastOrNull()?.id ?: 0
+            render()
+        }
+    }
+
+    private fun showChat(id: Long) {
+        val c = Store.contact(id)
+        if (c == null) { chatId = -1; render(); return }
+        backView.visibility = View.VISIBLE
+        setHeader(c.name)
+        addAction("ⓘ") { val cid = chatId; chatId = -1; openDetail(cid) }
+
+        val wrap = vbox().apply { setBackgroundColor(0xFFECE5DD.toInt()) }
+        // Aviso de ventana de 24 h
+        if (!c.windowOpen) {
+            val warn = vbox().apply {
+                setBackgroundColor(0xFFFFF3CD.toInt()); setPadding(dp(12), dp(8), dp(12), dp(8))
+            }
+            warn.addView(tv("Pasaron más de 24 h desde su último mensaje (o nunca te ha escrito). WhatsApp solo deja mandar una plantilla aprobada hasta que te conteste.", 12f, 0xFF7A5B00.toInt()))
+            warn.addView(tv("📨 Enviar plantilla de WhatsApp", 14f, C.TEAL, true).apply {
+                setPadding(0, dp(6), 0, 0)
+                setOnClickListener { pickWaTemplate(c) { t, params -> sendTemplate(c, t, params) } }
+            })
+            wrap.addView(warn)
+        }
+        val sv = ScrollView(this)
+        val box = vbox().apply { setPadding(dp(8), dp(8), dp(8), dp(8)) }
+        sv.addView(box)
+        wrap.addView(sv, lp(MATCH, 0, 1f))
+        chatBox = box; chatScroll = sv
+        if (chatMsgs.isEmpty()) box.addView(tv("Sin mensajes todavía.", 13f, C.MUTED).apply { gravity = Gravity.CENTER; setPadding(0, dp(30), 0, 0) }, lp(MATCH, WRAP))
+        var lastDay = ""
+        chatMsgs.forEach { m ->
+            val day = Fmt.date(m.ts)
+            if (day != lastDay) { box.addView(dayChip(m.ts)); lastDay = day }
+            box.addView(bubble(m))
+        }
+        sv.post { sv.fullScroll(View.FOCUS_DOWN) }
+
+        // Barra para escribir
+        val bar = hbox().apply { setBackgroundColor(C.WHITE); setPadding(dp(6), dp(6), dp(6), dp(6)) }
+        val input = EditText(this).apply {
+            hint = "Escribe un mensaje"
+            setText(chatPrefill); chatPrefill = ""
+            textSize = 15f
+            maxLines = 5
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            background = rounded(C.BG, dpf(20))
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+        }
+        bar.addView(tv("📋", 22f).apply {
+            setPadding(dp(6), 0, dp(8), 0)
+            setOnClickListener {
+                val ts = Store.templates
+                if (ts.isEmpty()) { toast("No hay respuestas rápidas"); return@setOnClickListener }
+                AlertDialog.Builder(this@MainActivity).setTitle("Respuesta rápida")
+                    .setItems(ts.map { it.title }.toTypedArray()) { _, w ->
+                        input.setText(Wa.fill(ts[w].body, c, Store.stageName(c.stageId), Prefs.business(this@MainActivity)))
+                        input.setSelection(input.text.length)
+                    }.show()
+            }
+        })
+        bar.addView(input, lp(0, WRAP, 1f))
+        val send = tv("➤", 22f, C.WHITE, true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(C.TEAL, dpf(22))
+        }
+        send.setOnClickListener {
+            val t = input.text.toString().trim()
+            if (t.isEmpty()) return@setOnClickListener
+            send.isEnabled = false
+            task({ Api.sendText(app, c.id, t) }, onError = { send.isEnabled = true }) { m ->
+                send.isEnabled = true
+                input.setText("")
+                addMsg(m)
+            }
+        }
+        bar.addView(send, lp(dp(44), dp(44)).margins(l = dp(6)))
+        wrap.addView(bar, lp(MATCH, WRAP))
+        content.addView(wrap, FrameLayout.LayoutParams(MATCH, MATCH))
+    }
+
+    private fun dayChip(ts: Long): View {
+        val f = hbox().apply { gravity = Gravity.CENTER; setPadding(0, dp(6), 0, dp(6)) }
+        f.addView(tv(Fmt.relative(Fmt.startOfDay(ts) + 12 * 3600_000L).substringBefore(" ").let {
+            if (it.startsWith("Hace") || it.startsWith("En") || it.contains("/")) Fmt.date(ts) else it
+        }, 12f, C.MUTED).apply {
+            background = rounded(0xFFE1F2FB.toInt(), dpf(8)); setPadding(dp(10), dp(3), dp(10), dp(3))
+        })
+        return f
+    }
+
+    private fun bubble(m: Msg): View {
+        val mine = m.dir == "out"
+        val row = LinearLayout(this).apply {
+            gravity = if (mine) Gravity.END else Gravity.START
+            setPadding(if (mine) dp(48) else 0, dp(2), if (mine) 0 else dp(48), dp(2))
+        }
+        val b = vbox().apply {
+            background = rounded(if (mine) 0xFFDCF8C6.toInt() else C.WHITE, dpf(10))
+            setPadding(dp(10), dp(6), dp(10), dp(4))
+            elevation = dpf(1)
+        }
+        if (m.mediaId.isNotEmpty()) {
+            val label = when (m.type) {
+                "image" -> "📷 Ver foto"; "audio" -> "▶ Escuchar audio"; "video" -> "🎥 Ver video"
+                "sticker" -> "💟 Ver sticker"; else -> "📄 Abrir documento"
+            }
+            b.addView(tv(label, 14f, C.TEAL, true).apply {
+                setPadding(0, dp(2), 0, dp(2))
+                setOnClickListener { openMedia(m) }
+            })
+        }
+        if (m.type == "template") b.addView(tv("📨 Plantilla", 11f, C.MUTED))
+        if (m.text.isNotEmpty()) b.addView(tv(m.text, 15f).apply { setTextIsSelectable(true); autoLinkMask = android.text.util.Linkify.WEB_URLS })
+        val time = java.text.SimpleDateFormat("HH:mm", Locale.US).format(Date(m.ts))
+        val ticks = if (!mine) "" else when (m.status) {
+            "read" -> " ✓✓"; "delivered" -> " ✓✓"; "failed" -> " ⚠"; else -> " ✓"
+        }
+        val who = if (mine && isAdmin && m.userName.isNotEmpty()) m.userName + " · " else ""
+        b.addView(tv(who + time + ticks, 10f, if (m.status == "read") 0xFF34B7F1.toInt() else C.MUTED).apply { gravity = Gravity.END }, lp(MATCH, WRAP))
+        if (m.status == "failed") b.addView(tv("No se entregó: " + m.error.ifEmpty { "error de WhatsApp" }, 11f, C.RED))
+        row.addView(b, lp(WRAP, WRAP))
+        return row
+    }
+
+    private fun addMsg(m: Msg) {
+        if (chatMsgs.any { it.id == m.id }) return
+        chatMsgs.add(m)
+        chatLastId = maxOf(chatLastId, m.id)
+        val box = chatBox ?: return
+        if (box.childCount == 1 && chatMsgs.size == 1) box.removeAllViews()
+        box.addView(bubble(m))
+        chatScroll?.post { chatScroll?.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    /** Revisa si hay mensajes nuevos o cambios de palomitas en el chat abierto. */
+    private fun pollChat() {
+        val id = chatId
+        if (id <= 0 || chatBusy) return
+        chatBusy = true
+        val since = (chatMsgs.filter { it.dir == "out" && it.status != "read" }.minOfOrNull { it.id } ?: (chatLastId + 1)) - 1
+        exec.execute {
+            val list = try { Api.messages(app, id, minOf(since, chatLastId)) } catch (e: Exception) { null }
+            var gotIncoming = false
+            if (list != null && list.any { it.dir == "in" && it.id > chatLastId }) {
+                gotIncoming = true
+                try { Api.markRead(app, id) } catch (e: Exception) {}
+            }
+            runOnUiThread {
+                chatBusy = false
+                if (list == null || chatId != id) return@runOnUiThread
+                var statusChanged = false
+                list.forEach { m ->
+                    val i = chatMsgs.indexOfFirst { it.id == m.id }
+                    if (i >= 0) { if (chatMsgs[i].status != m.status) { chatMsgs[i] = m; statusChanged = true } }
+                    else addMsg(m)
+                }
+                if (statusChanged) render()
+                if (gotIncoming) quietRefresh()
+            }
+        }
+    }
+
+    private fun sendTemplate(c: Contact, t: WaTemplate, params: List<String>) {
+        task({ Api.sendWaTemplate(app, c.id, t, params) }) { m ->
+            toast("Plantilla enviada ✅")
+            if (chatId == c.id) addMsg(m)
+        }
+    }
+
+    /** Elige una plantilla aprobada de Meta y pide sus variables {{1}}, {{2}}… */
+    private fun pickWaTemplate(c: Contact?, done: (WaTemplate, List<String>) -> Unit) {
+        task({ Api.waTemplates(app) }) { all ->
+            val list = all.filter { it.usable }
+            if (list.isEmpty()) { toast("No tienes plantillas aprobadas en Meta (solo se pueden usar las de texto)"); return@task }
+            AlertDialog.Builder(this).setTitle("Plantillas de WhatsApp")
+                .setItems(list.map { it.name + " (" + it.language + ")" }.toTypedArray()) { _, w ->
+                    val t = list[w]
+                    if (t.params == 0) { done(t, emptyList()); return@setItems }
+                    val box = vbox().apply { setPadding(dp(20), dp(8), dp(20), 0) }
+                    box.addView(tv(t.body, 13f, C.MUTED))
+                    val fields = (1..t.params).map { i ->
+                        val def = if (i == 1) (c?.name?.trim()?.split(" ")?.first() ?: "{nombre}") else ""
+                        input("Valor para {{$i}}", def).also { box.addView(it) }
+                    }
+                    AlertDialog.Builder(this).setTitle(t.name).setView(ScrollView(this).apply { addView(box) })
+                        .setPositiveButton("Enviar") { _, _ ->
+                            val vals = fields.map { it.text.toString().trim() }
+                            if (vals.any { it.isEmpty() }) { toast("Llena todos los valores"); return@setPositiveButton }
+                            done(t, vals)
+                        }
+                        .setNegativeButton("Cancelar", null).show()
+                }.show()
+        }
+    }
+
+    private fun stopAudio() {
+        try { player?.stop(); player?.release() } catch (e: Exception) {}
+        player = null
+    }
+
+    private fun openMedia(m: Msg) {
+        toast("Descargando…")
+        task({ Api.media(app, m.mediaId) }) { bytes ->
+            when (m.type) {
+                "image", "sticker" -> {
+                    val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    if (bmp == null) { toast("No se pudo mostrar la imagen"); return@task }
+                    val iv = android.widget.ImageView(this).apply {
+                        setImageBitmap(bmp); adjustViewBounds = true
+                    }
+                    AlertDialog.Builder(this).setView(iv).setPositiveButton("Cerrar", null)
+                        .setNeutralButton("Guardar") { _, _ -> saveToDownloads(bytes, m) }.show()
+                }
+                "audio" -> {
+                    stopAudio()
+                    val ext = if (m.mime.contains("mpeg")) "mp3" else if (m.mime.contains("mp4") || m.mime.contains("aac")) "m4a" else "ogg"
+                    val f = java.io.File(cacheDir, "audio_${m.id}.$ext")
+                    f.writeBytes(bytes)
+                    try {
+                        player = android.media.MediaPlayer().apply {
+                            setDataSource(f.absolutePath); prepare(); start()
+                            setOnCompletionListener { stopAudio() }
+                        }
+                        AlertDialog.Builder(this).setTitle("🎤 Reproduciendo audio")
+                            .setPositiveButton("Detener") { _, _ -> stopAudio() }
+                            .setOnDismissListener { stopAudio() }.show()
+                    } catch (e: Exception) { toast("No se pudo reproducir el audio") }
+                }
+                else -> saveToDownloads(bytes, m)
+            }
+        }
+    }
+
+    /** Guarda el archivo en Descargas y lo abre. */
+    private fun saveToDownloads(bytes: ByteArray, m: Msg) {
+        if (Build.VERSION.SDK_INT < 29) { toast("Tu Android no permite guardar desde aquí"); return }
+        val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(m.mime.substringBefore(";")) ?: "bin"
+        val name = (if (m.type == "document" && m.text.contains('.')) m.text else "whatsapp_${m.id}.$ext").replace("/", "_")
+        try {
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(android.provider.MediaStore.MediaColumns.MIME_TYPE, m.mime.substringBefore(";").ifEmpty { "application/octet-stream" })
+            }
+            val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw Exception()
+            contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+            toast("Guardado en Descargas: $name")
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, m.mime.substringBefore(";")).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+            } catch (e: Exception) { }
+        } catch (e: Exception) { toast("No se pudo guardar el archivo") }
     }
 
     // =========================================================
@@ -696,8 +916,8 @@ class MainActivity : Activity() {
         if (info.childCount > 0) cv.addView(info)
 
         val bar = hbox().apply { setPadding(0, dp(8), 0, 0) }
-        bar.addView(tv("💬 WhatsApp", 13f, C.TEAL, true).apply {
-            setOnClickListener { Wa.open(this@MainActivity, c.phone, null); logLater(c.id, "wa", "Chat abierto") }
+        bar.addView(tv("💬 Chat", 13f, C.TEAL, true).apply {
+            setOnClickListener { openChat(c.id) }
         }, lp(0, WRAP, 1f))
         if (idx > 0) bar.addView(tv("◀", 16f, C.MUTED, true).apply {
             setPadding(dp(10), 0, dp(10), 0)
@@ -910,7 +1130,7 @@ class MainActivity : Activity() {
         row.addView(mid, lp(0, WRAP, 1f))
         row.addView(tv("💬", 22f).apply {
             setPadding(dp(10), dp(4), dp(10), dp(4))
-            setOnClickListener { Wa.open(this@MainActivity, c.phone, null); logLater(c.id, "wa", "Chat abierto") }
+            setOnClickListener { openChat(c.id) }
         })
         return row
     }
@@ -1050,9 +1270,7 @@ class MainActivity : Activity() {
         val since = "Cliente desde " + Fmt.date(c.created) + if (c.ownerName.isNotEmpty()) "  ·  👤 ${c.ownerName}" else ""
         main.addView(tv(since, 12f, C.MUTED))
         val acts = hbox().apply { setPadding(0, dp(12), 0, 0) }
-        acts.addView(btn("💬 WhatsApp", C.GREEN) {
-            Wa.open(this, c.phone, null); logLater(c.id, "wa", "Chat abierto")
-        }, lp(0, WRAP, 1f).margins(r = dp(6)))
+        acts.addView(btn("💬 Chat" + if (c.unread > 0) " (${c.unread})" else "", C.GREEN) { openChat(c.id) }, lp(0, WRAP, 1f).margins(r = dp(6)))
         acts.addView(btn("✉ Plantilla", C.TEAL) { chooseTemplate(c) }, lp(0, WRAP, 1f).margins(r = dp(6)))
         acts.addView(btn("📞", C.COLUMN, C.TEAL) {
             logLater(c.id, "llamada", "Llamada")
@@ -1060,49 +1278,6 @@ class MainActivity : Activity() {
         })
         main.addView(acts)
         box.addView(main, lp(MATCH, WRAP).margins(b = dp(10)))
-
-        // Contestar desde el CRM (usa la respuesta rápida de la notificación de WhatsApp)
-        val rc = card()
-        rc.addView(tv("CONTESTAR DESDE AQUÍ", 12f, C.MUTED, true))
-        if (c.lastMsg.isNotEmpty()) rc.addView(tv("Último: " + c.lastMsg.take(160), 13f, C.MUTED).apply { setPadding(0, dp(4), 0, dp(4)) })
-        val replyBox = input("Escribe tu respuesta…", "",
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES).apply { maxLines = 5 }
-        rc.addView(replyBox)
-        val rr = hbox().apply { setPadding(0, dp(6), 0, 0) }
-        rr.addView(btn("📋 Plantilla", C.COLUMN, C.TEAL) {
-            val ts = Store.templates
-            if (ts.isEmpty()) { toast("No hay plantillas"); return@btn }
-            AlertDialog.Builder(this).setTitle("Insertar plantilla")
-                .setItems(ts.map { it.title }.toTypedArray()) { _, w ->
-                    replyBox.setText(Wa.fill(ts[w].body, c, Store.stageName(c.stageId), Prefs.business(this)))
-                    replyBox.setSelection(replyBox.text.length)
-                }.show()
-        }, lp(0, WRAP, 1f).margins(r = dp(6)))
-        rr.addView(btn("Enviar ➤", C.GREEN) {
-            val t = replyBox.text.toString().trim()
-            if (t.isEmpty()) { replyBox.error = "Escribe algo"; return@btn }
-            task({
-                Api.reply(app, c.id, t)
-                Store.reload(app)
-                Store.logs[c.id] = Api.logs(app, c.id)
-            }, onError = { e ->
-                if (e is ApiError && e.code == 409) {
-                    AlertDialog.Builder(this).setTitle("Contestar en WhatsApp")
-                        .setMessage("Este chat solo se puede contestar desde aquí mientras su aviso de WhatsApp sigue en la barra de notificaciones. ¿Lo abro en WhatsApp con tu mensaje?")
-                        .setPositiveButton("Abrir WhatsApp") { _, _ ->
-                            logLater(c.id, "wa", "Chat abierto")
-                            Wa.open(this, c.phone, t)
-                        }
-                        .setNegativeButton("Cancelar", null).show()
-                }
-            }) {
-                toast("Enviado ✅")
-                render()
-            }
-        }, lp(0, WRAP, 1f))
-        rc.addView(rr)
-        rc.addView(tv("Se envía por tu WhatsApp. Funciona con los chats que tienen aviso de WhatsApp pendiente; si no, te ofrezco abrir el chat.", 11f, C.MUTED).apply { setPadding(0, dp(6), 0, 0) })
-        box.addView(rc, lp(MATCH, WRAP).margins(b = dp(10)))
 
         val stCard = card()
         stCard.addView(tv("ETAPA", 12f, C.MUTED, true))
@@ -1223,13 +1398,10 @@ class MainActivity : Activity() {
 
     private fun chooseTemplate(c: Contact) {
         val ts = Store.templates
-        if (ts.isEmpty()) { toast("No hay plantillas"); return }
-        AlertDialog.Builder(this).setTitle("Enviar plantilla")
+        if (ts.isEmpty()) { openChat(c.id); return }
+        AlertDialog.Builder(this).setTitle("Respuesta rápida")
             .setItems(ts.map { it.title }.toTypedArray()) { _, w ->
-                val t = ts[w]
-                val msg = Wa.fill(t.body, c, Store.stageName(c.stageId), Prefs.business(this))
-                logLater(c.id, "wa", "Plantilla enviada: ${t.title}")
-                Wa.open(this, c.phone, msg)
+                openChat(c.id, Wa.fill(ts[w].body, c, Store.stageName(c.stageId), Prefs.business(this)))
             }.show()
     }
 
@@ -1439,21 +1611,27 @@ class MainActivity : Activity() {
         box.addView(tv("Los administradores ven a todos los clientes, asignan contactos, editan etapas y plantillas y manejan el equipo. Los agentes solo ven los clientes que tienen asignados.", 13f, C.MUTED).apply {
             setPadding(dp(4), 0, dp(4), dp(10))
         })
-        if (!Api.isClient(this)) {
+        run {
             val lc = card()
             lc.addView(tv("CHATS NUEVOS DE WHATSAPP SE ASIGNAN A", 12f, C.MUTED, true))
             val opts = mutableListOf<Pair<Long, String>>(0L to "Administrador principal", -1L to "Repartir entre agentes (por turno)")
             Store.users.filter { it.active }.forEach { opts.add(it.id to it.name) }
-            val cur = Prefs.leadOwner(this)
             val sp = Spinner(this).apply {
                 adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, opts.map { it.second })
-                setSelection(opts.indexOfFirst { it.first == cur }.coerceAtLeast(0))
-                onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
-                    override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, pos: Int, id: Long) {
-                        Prefs.setLeadOwner(this@MainActivity, opts[pos].first)
-                    }
-                    override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                isEnabled = false
+            }
+            var ready = false
+            task({ Api.leadOwner(app) }) { cur ->
+                sp.setSelection(opts.indexOfFirst { it.first == cur }.coerceAtLeast(0))
+                sp.isEnabled = true
+                sp.post { ready = true }
+            }
+            sp.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                    if (!ready) return
+                    task({ Api.setLeadOwner(app, opts[pos].first) }) { toast("Guardado ✅") }
                 }
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
             }
             lc.addView(sp)
             box.addView(lc, lp(MATCH, WRAP).margins(b = dp(10)))
@@ -1491,7 +1669,7 @@ class MainActivity : Activity() {
         val box = vbox().apply { setPadding(dp(20), dp(8), dp(20), dp(8)) }
         val name = input("Nombre completo", u.name, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS)
         val user = input("Usuario para entrar (sin espacios)", u.username, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
-        val pass = input(if (isNew) "PIN (mínimo 4)" else "Nuevo PIN (vacío = no cambiar)", "",
+        val pass = input(if (isNew) "Contraseña (mínimo 6)" else "Nueva contraseña (vacío = no cambiar)", "",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
         box.addView(name); box.addView(user); box.addView(pass)
         box.addView(tv("Rol", 12f, C.MUTED).apply { setPadding(dp(4), dp(10), 0, 0) })
@@ -1516,8 +1694,8 @@ class MainActivity : Activity() {
                 val p = pass.text.toString()
                 if (n.isEmpty()) { name.error = "Escribe el nombre"; return@setOnClickListener }
                 if (!Regex("^[a-z0-9._-]{3,40}$").matches(un)) { user.error = "Mínimo 3 letras o números, sin espacios"; return@setOnClickListener }
-                if (isNew && p.length < 4) { pass.error = "Mínimo 4 caracteres"; return@setOnClickListener }
-                if (!isNew && p.isNotEmpty() && p.length < 4) { pass.error = "Mínimo 4 caracteres"; return@setOnClickListener }
+                if (isNew && p.length < 6) { pass.error = "Mínimo 6 caracteres"; return@setOnClickListener }
+                if (!isNew && p.isNotEmpty() && p.length < 6) { pass.error = "Mínimo 6 caracteres"; return@setOnClickListener }
                 u.name = n; u.username = un
                 u.role = if (rg.checkedRadioButtonId == 302) "admin" else "agent"
                 if (!isNew && u.id != myId) u.active = active.isChecked
@@ -1526,9 +1704,9 @@ class MainActivity : Activity() {
                     dialog.dismiss()
                     if (isNew) {
                         AlertDialog.Builder(this).setTitle("Usuario creado ✅")
-                            .setMessage("Datos para entrar:\n\nUsuario: $un\nPIN: $p\n\nSi usará su propio celular, enciende Resumen → ⚙ → Compartir con mi equipo y mándale la dirección.")
+                            .setMessage("Compártele estos datos para que entre desde su celular:\n\nServidor: ${Prefs.server(this)}\nUsuario: $un\nContraseña: $p")
                             .setPositiveButton("Enviar por WhatsApp") { _, _ ->
-                                val msg = "Tu acceso al CRM:\nUsuario: $un\nPIN: $p"
+                                val msg = "Tu acceso al CRM:\nServidor: ${Prefs.server(this)}\nUsuario: $un\nContraseña: $p\n\nInstala la app CRM WhatsApp y entra con estos datos."
                                 startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, msg), "Enviar acceso"))
                             }
                             .setNegativeButton("Cerrar", null).show()
@@ -1564,7 +1742,7 @@ class MainActivity : Activity() {
         val box = vbox().apply { setPadding(dp(20), dp(8), dp(20), 0) }
         box.addView(tv("Sesión", 12f, C.MUTED))
         box.addView(tv((me?.name ?: "") + "  ·  " + (if (me?.isAdmin == true) "Administrador" else "Agente"), 15f, C.TEXT, true))
-        box.addView(tv("@" + (me?.username ?: "") + if (Api.isClient(this)) "  ·  conectado a " + Prefs.server(this) else "  ·  datos en este celular", 12f, C.MUTED))
+        box.addView(tv("@" + (me?.username ?: "") + "  ·  " + Prefs.server(this), 12f, C.MUTED))
         val accRow = hbox().apply { setPadding(0, dp(8), 0, dp(6)) }
         box.addView(accRow)
 
@@ -1589,69 +1767,75 @@ class MainActivity : Activity() {
                 render()
             }
             .setNegativeButton("Cancelar", null).create()
-        accRow.addView(btn("🔑 Cambiar PIN", C.COLUMN, C.TEAL) { dialog.dismiss(); changePassword() }, lp(0, WRAP, 1f).margins(r = dp(6)))
+        accRow.addView(btn("🔑 Contraseña", C.COLUMN, C.TEAL) { dialog.dismiss(); changePassword() }, lp(0, WRAP, 1f).margins(r = dp(6)))
         accRow.addView(btn("Salir", C.RED) {
             dialog.dismiss()
             confirm("¿Cerrar sesión en este celular?") { logout() }
         })
-        if (isAdmin && !Api.isClient(this)) {
-            box.addView(btn("📡 Compartir con mi equipo" + if (ServerService.running) " (encendido)" else "", C.DARK) {
-                dialog.dismiss(); shareDialog()
-            }, 1, lp(MATCH, WRAP).margins(t = dp(4), b = dp(4)))
-        }
         dialog.show()
     }
 
     private fun changePassword() {
         val box = vbox().apply { setPadding(dp(20), dp(8), dp(20), 0) }
-        val cur = input("PIN actual", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
-        val nw = input("Nuevo PIN (mínimo 4)", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val cur = input("Contraseña actual", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val nw = input("Nueva contraseña (mínimo 6)", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
         box.addView(cur); box.addView(nw)
-        AlertDialog.Builder(this).setTitle("Cambiar PIN").setView(box)
+        AlertDialog.Builder(this).setTitle("Cambiar contraseña").setView(box)
             .setPositiveButton("Guardar") { _, _ ->
                 val a = cur.text.toString(); val b = nw.text.toString()
-                if (b.length < 4) { toast("El nuevo PIN debe tener al menos 4 caracteres"); return@setPositiveButton }
-                task({ Api.changePassword(app, a, b) }) { toast("PIN actualizado ✅") }
+                if (b.length < 6) { toast("La nueva contraseña debe tener al menos 6 caracteres"); return@setPositiveButton }
+                task({ Api.changePassword(app, a, b) }) { toast("Contraseña actualizada ✅") }
             }
             .setNegativeButton("Cancelar", null).show()
     }
 
     // =========================================================
-    // Difusión: envía una plantilla a una lista, uno por uno
+    // Difusión por la API de WhatsApp
     // =========================================================
+    private var bcRunning = false
+
     private fun startBroadcast(list: List<Contact>) {
         if (list.isEmpty()) { toast("No hay contactos en esta lista"); return }
-        val ts = Store.templates
-        if (ts.isEmpty()) { toast("No hay plantillas"); return }
+        val open = list.filter { it.windowOpen }
         val scope = if (tagFilter != null) "con la etiqueta \"$tagFilter\"" else "de la lista actual"
         AlertDialog.Builder(this).setTitle("Difusión a ${list.size} contacto(s) $scope")
-            .setItems(ts.map { it.title }.toTypedArray()) { _, w ->
-                bcTemplate = ts[w]; bcQueue = list.map { it.id }; bcIndex = 0
-                nextBroadcast()
+            .setItems(arrayOf(
+                "Plantilla aprobada de WhatsApp (llega a todos)",
+                "Respuesta rápida del CRM (solo ${open.size} que escribieron en las últimas 24 h)"
+            )) { _, w ->
+                if (w == 0) pickWaTemplate(null) { t, params -> runBroadcast(list) { c -> Api.sendWaTemplate(app, c.id, t, params.map { p -> p.replace("{nombre}", c.name.trim().split(" ").first()) }) } }
+                else {
+                    val ts = Store.templates
+                    if (ts.isEmpty() || open.isEmpty()) { toast("No hay plantillas o nadie escribió en 24 h"); return@setItems }
+                    AlertDialog.Builder(this).setTitle("Respuesta rápida")
+                        .setItems(ts.map { it.title }.toTypedArray()) { _, k ->
+                            runBroadcast(open) { c -> Api.sendText(app, c.id, Wa.fill(ts[k].body, c, Store.stageName(c.stageId), Prefs.business(this))) }
+                        }.show()
+                }
             }
             .setNegativeButton("Cancelar", null).show()
     }
 
-    private fun nextBroadcast() {
-        val t = bcTemplate ?: return
-        if (bcIndex >= bcQueue.size) {
-            toast("Difusión terminada ✅"); bcTemplate = null; refresh(); return
-        }
-        val c = Store.contact(bcQueue[bcIndex])
-        if (c == null) { bcIndex++; nextBroadcast(); return }
-        val msg = Wa.fill(t.body, c, Store.stageName(c.stageId), Prefs.business(this))
-        AlertDialog.Builder(this)
-            .setTitle("Difusión ${bcIndex + 1} de ${bcQueue.size}")
-            .setMessage("Para: ${c.name}\n\n$msg")
-            .setCancelable(false)
-            .setPositiveButton("Abrir WhatsApp") { _, _ ->
-                logLater(c.id, "wa", "Difusión: ${t.title}")
-                bcIndex++; bcAwaiting = true
-                Wa.open(this, c.phone, msg)
+    private fun runBroadcast(list: List<Contact>, send: (Contact) -> Unit) {
+        confirm("¿Enviar a ${list.size} contacto(s)? Se manda uno por uno desde el servidor.") {
+            bcRunning = true
+            toast("Enviando…")
+            task({
+                var ok = 0; val fails = mutableListOf<String>()
+                list.forEach { c ->
+                    try { send(c); ok++ } catch (e: Exception) { fails.add("${c.name}: ${e.message}") }
+                    Thread.sleep(250)
+                }
+                Store.reload(app)
+                ok to fails
+            }, onError = { bcRunning = false }) { (ok, fails) ->
+                bcRunning = false
+                AlertDialog.Builder(this).setTitle("Difusión terminada")
+                    .setMessage("Enviados: $ok\nCon error: ${fails.size}" + if (fails.isNotEmpty()) "\n\n" + fails.take(8).joinToString("\n") else "")
+                    .setPositiveButton("OK", null).show()
+                render()
             }
-            .setNeutralButton("Saltar") { _, _ -> bcIndex++; nextBroadcast() }
-            .setNegativeButton("Terminar") { _, _ -> bcTemplate = null; refresh() }
-            .show()
+        }
     }
 
     // =========================================================
@@ -1746,9 +1930,9 @@ class MainActivity : Activity() {
             }
             REQ_EXPORT -> {
                 try {
-                    contentResolver.openOutputStream(uri)?.use {
-                        it.write(Csv.export(filteredContacts(), Store.stages).toByteArray(Charsets.UTF_8))
-                    }
+                    val data = pendingExport ?: Csv.export(filteredContacts(), Store.stages)
+                    pendingExport = null
+                    contentResolver.openOutputStream(uri)?.use { it.write(data.toByteArray(Charsets.UTF_8)) }
                     toast("Respaldo guardado ✅")
                 } catch (e: Exception) { toast("Error al guardar") }
             }
