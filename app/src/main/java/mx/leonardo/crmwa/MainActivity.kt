@@ -146,6 +146,9 @@ class MainActivity : Activity() {
         ) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
 
         pendingIntent = intent
+        if (!Api.isClient(this) && Prefs.serverOn(this) && !ServerService.running) {
+            try { ServerService.start(this) } catch (e: Exception) {}
+        }
         render()
         if (loggedIn) refresh()
     }
@@ -242,7 +245,7 @@ class MainActivity : Activity() {
     private fun logout() {
         Prefs.setToken(this, "")
         Store.clear()
-        Reminders.clearAll(this)
+        if (Api.isClient(this)) Reminders.clearAll(this)
         detailId = -1; teamOpen = false; tab = 0; ownerFilter = null; tagFilter = null; search = ""
         render()
     }
@@ -253,7 +256,7 @@ class MainActivity : Activity() {
         val cid = i.getLongExtra("contact_id", -1L)
         if (cid > 0) {
             i.removeExtra("contact_id")
-            if (Store.contact(cid) != null) openDetail(cid) else toast("Ese contacto ya no está asignado a ti")
+            if (Store.contact(cid) != null) openDetail(cid) else toast("Ese cliente es de otro usuario. Entra con su cuenta para verlo.")
             return
         }
         if (i.action == Intent.ACTION_SEND) {
@@ -379,36 +382,58 @@ class MainActivity : Activity() {
     // =========================================================
     private fun showLogin() {
         setHeader("CRM WhatsApp")
+        val client = Api.isClient(this)
         val (_, box) = scrollPage()
-        box.addView(tv("💬", 54f).apply { gravity = Gravity.CENTER; setPadding(0, dp(24), 0, 0) }, lp(MATCH, WRAP))
-        box.addView(tv("Entra a tu CRM", 22f, C.TEXT, true).apply { gravity = Gravity.CENTER }, lp(MATCH, WRAP))
-        box.addView(tv("Tu administrador te da la dirección del servidor, tu usuario y tu contraseña.", 14f, C.MUTED).apply {
+        box.addView(tv(if (client) "📲" else "💬", 54f).apply { gravity = Gravity.CENTER; setPadding(0, dp(24), 0, 0) }, lp(MATCH, WRAP))
+        box.addView(tv(if (client) "Conectarte al celular principal" else "Entra a tu CRM", 22f, C.TEXT, true).apply { gravity = Gravity.CENTER }, lp(MATCH, WRAP))
+        val hint = when {
+            client -> "Pide al administrador la dirección que aparece en su celular (Resumen → ⚙ → Compartir con mi equipo). Deben estar en la misma red WiFi o en su hotspot."
+            Local.hasUsers(this) -> "Escribe tu usuario y PIN."
+            else -> "Primera vez: escribe el usuario y PIN que quieras. Quedarás como administrador."
+        }
+        box.addView(tv(hint, 14f, C.MUTED).apply {
             gravity = Gravity.CENTER; setPadding(dp(16), dp(6), dp(16), dp(16))
         }, lp(MATCH, WRAP))
 
         val cv = card()
-        val server = input("Servidor (ej. https://micrm.up.railway.app)", Prefs.server(this).ifEmpty { "https://" },
+        val server = input("Ej. 192.168.1.50:8080", Prefs.server(this).removePrefix("http://"),
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         val user = input("Usuario", Prefs.lastUser(this), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
-        val pass = input("Contraseña", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
-        cv.addView(tv("Servidor", 12f, C.MUTED)); cv.addView(server)
+        val pass = input("PIN o contraseña", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        if (client) { cv.addView(tv("Dirección del celular principal", 12f, C.MUTED)); cv.addView(server) }
         cv.addView(tv("Usuario", 12f, C.MUTED).apply { setPadding(0, dp(8), 0, 0) }); cv.addView(user)
-        cv.addView(tv("Contraseña", 12f, C.MUTED).apply { setPadding(0, dp(8), 0, 0) }); cv.addView(pass)
+        cv.addView(tv("PIN", 12f, C.MUTED).apply { setPadding(0, dp(8), 0, 0) }); cv.addView(pass)
         val enter = btn("Entrar", C.GREEN) {
-            var url = server.text.toString().trim().trimEnd('/')
             val u = user.text.toString().trim().lowercase()
             val p = pass.text.toString()
-            if (url.length < 8 || url == "https:/" || url == "https:") { server.error = "Escribe la dirección"; return@btn }
-            if (!url.startsWith("http://") && !url.startsWith("https://")) url = "https://$url"
+            if (client) {
+                var url = server.text.toString().trim().trimEnd('/')
+                if (url.isEmpty()) { server.error = "Escribe la dirección"; return@btn }
+                if (!url.startsWith("http://") && !url.startsWith("https://")) url = "http://$url"
+                if (!url.substringAfter("://").contains(':')) url += ":${CrmServer.PORT}"
+                Prefs.setServer(this, url)
+            }
             if (u.isEmpty()) { user.error = "Escribe tu usuario"; return@btn }
-            if (p.isEmpty()) { pass.error = "Escribe tu contraseña"; return@btn }
-            Prefs.setServer(this, url)
+            if (p.isEmpty()) { pass.error = "Escribe tu PIN"; return@btn }
             task({ Api.needsSetup(app) }) { needs ->
                 if (needs) firstAdmin(u, p) else doLogin(u, p)
             }
         }
         cv.addView(enter, lp(MATCH, WRAP).margins(t = dp(16)))
         box.addView(cv, lp(MATCH, WRAP))
+
+        val switch = tv(
+            if (client) "← Usar el CRM guardado en este celular" else "¿El CRM está en el celular de tu jefe? Conéctate a él →",
+            14f, C.TEAL, true
+        ).apply {
+            gravity = Gravity.CENTER; setPadding(dp(12), dp(20), dp(12), dp(12))
+            setOnClickListener {
+                Prefs.setMode(this@MainActivity, if (client) "local" else "client")
+                Prefs.setToken(this@MainActivity, "")
+                render()
+            }
+        }
+        box.addView(switch, lp(MATCH, WRAP))
     }
 
     private fun doLogin(u: String, p: String) {
@@ -420,8 +445,9 @@ class MainActivity : Activity() {
     }
 
     private fun firstAdmin(u: String, p: String) {
+        if (p.length < 4) { toast("El PIN debe tener al menos 4 caracteres"); return }
         val box = vbox().apply { setPadding(dp(20), dp(8), dp(20), 0) }
-        box.addView(tv("Este servidor es nuevo. Vamos a crear el primer administrador con el usuario \"$u\" y la contraseña que escribiste.", 14f, C.MUTED))
+        box.addView(tv("Vamos a crear el administrador con el usuario \"$u\" y el PIN que escribiste. Si ya tenías clientes guardados, quedan a tu nombre.", 14f, C.MUTED))
         val name = input("Tu nombre", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS)
         box.addView(name)
         AlertDialog.Builder(this).setTitle("Crear administrador").setView(box)
@@ -438,11 +464,45 @@ class MainActivity : Activity() {
     private fun showLoading() {
         setHeader("CRM WhatsApp")
         val box = vbox().apply { gravity = Gravity.CENTER; setPadding(dp(24), dp(24), dp(24), dp(24)) }
-        box.addView(tv("Conectando con el servidor…", 16f, C.MUTED).apply { gravity = Gravity.CENTER })
-        box.addView(tv(Prefs.server(this), 12f, C.MUTED).apply { gravity = Gravity.CENTER; setPadding(0, dp(6), 0, dp(20)) })
-        box.addView(btn("Reintentar", C.TEAL) { refresh() }, lp(WRAP, WRAP))
+        val client = Api.isClient(this)
+        box.addView(tv(if (client) "Conectando con el celular principal…" else "Cargando…", 16f, C.MUTED).apply { gravity = Gravity.CENTER })
+        if (client) box.addView(tv(Prefs.server(this), 12f, C.MUTED).apply { gravity = Gravity.CENTER; setPadding(0, dp(6), 0, dp(20)) })
+        box.addView(btn("Reintentar", C.TEAL) { refresh() }, lp(WRAP, WRAP).margins(t = dp(12)))
         box.addView(btn("Cerrar sesión", C.COLUMN, C.TEAL) { logout() }, lp(WRAP, WRAP).margins(t = dp(10)))
         content.addView(box, FrameLayout.LayoutParams(MATCH, MATCH))
+    }
+
+    // =========================================================
+    // Compartir con el equipo (este celular como servidor)
+    // =========================================================
+    private fun shareDialog() {
+        val box = vbox().apply { setPadding(dp(20), dp(8), dp(20), 0) }
+        val on = ServerService.running
+        val ips = CrmServer.addresses()
+        box.addView(tv(if (on) "🟢 Encendido" else "⚪ Apagado", 16f, if (on) C.GREEN else C.MUTED, true))
+        if (ServerService.lastError.isNotEmpty() && !on) box.addView(tv(ServerService.lastError, 12f, C.RED))
+        box.addView(tv("Los agentes instalan esta misma app, tocan \"Conéctate a él\" y escriben esta dirección:", 13f, C.MUTED).apply { setPadding(0, dp(8), 0, dp(4)) })
+        if (ips.isEmpty()) box.addView(tv("Sin red: conéctate a un WiFi o enciende tu hotspot.", 14f, C.RED, true))
+        ips.forEach { box.addView(tv("$it:${CrmServer.PORT}", 20f, C.TEXT, true).apply { setTextIsSelectable(true) }) }
+        box.addView(tv("• Funciona en la misma red WiFi o si se conectan al hotspot de este celular.\n• Deja este celular con la app abierta o en segundo plano, cargando y con datos.\n• Si la dirección cambia, compártela de nuevo.", 12f, C.MUTED).apply { setPadding(0, dp(10), 0, 0) })
+        val b = AlertDialog.Builder(this).setTitle("📡 Compartir con mi equipo").setView(ScrollView(this).apply { addView(box) })
+            .setNegativeButton("Cerrar", null)
+        if (on) {
+            b.setPositiveButton("Apagar") { _, _ ->
+                Prefs.setServerOn(this, false); ServerService.stop(this); toast("Servidor apagado")
+            }
+            if (ips.isNotEmpty()) b.setNeutralButton("Enviar dirección") { _, _ ->
+                val msg = "Para entrar al CRM:\n1. Instala la app CRM WhatsApp\n2. Toca \"Conéctate a él\"\n3. Escribe: ${ips.first()}:${CrmServer.PORT}\n4. Entra con tu usuario y PIN\n\n(Debes estar en el mismo WiFi que el celular principal)"
+                startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, msg), "Enviar dirección"))
+            }
+        } else {
+            b.setPositiveButton("Encender") { _, _ ->
+                Prefs.setServerOn(this, true)
+                try { ServerService.start(this) } catch (e: Exception) { toast("No se pudo encender: ${e.message}") }
+                content.postDelayed({ shareDialog() }, 900)
+            }
+        }
+        b.show()
     }
 
     // =========================================================
@@ -894,7 +954,7 @@ class MainActivity : Activity() {
             })
         } else fu.addView(tv("Sin seguimiento programado", 14f, C.MUTED).apply { setPadding(0, dp(6), 0, 0) })
         if (c.ownerId != myId && c.ownerName.isNotEmpty())
-            fu.addView(tv("El aviso le llegará a ${c.ownerName}", 12f, C.MUTED))
+            fu.addView(tv("Seguimiento de ${c.ownerName}", 12f, C.MUTED))
         val q = hbox().apply { setPadding(0, dp(10), 0, 0) }
         listOf("Mañana" to 1, "3 días" to 3, "1 semana" to 7).forEach { (label, days) ->
             q.addView(btn(label, C.COLUMN, C.TEAL) {
@@ -1239,7 +1299,7 @@ class MainActivity : Activity() {
         val box = vbox().apply { setPadding(dp(20), dp(8), dp(20), dp(8)) }
         val name = input("Nombre completo", u.name, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS)
         val user = input("Usuario para entrar (sin espacios)", u.username, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
-        val pass = input(if (isNew) "Contraseña (mínimo 6)" else "Nueva contraseña (vacío = no cambiar)", "",
+        val pass = input(if (isNew) "PIN (mínimo 4)" else "Nuevo PIN (vacío = no cambiar)", "",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
         box.addView(name); box.addView(user); box.addView(pass)
         box.addView(tv("Rol", 12f, C.MUTED).apply { setPadding(dp(4), dp(10), 0, 0) })
@@ -1264,8 +1324,8 @@ class MainActivity : Activity() {
                 val p = pass.text.toString()
                 if (n.isEmpty()) { name.error = "Escribe el nombre"; return@setOnClickListener }
                 if (!Regex("^[a-z0-9._-]{3,40}$").matches(un)) { user.error = "Mínimo 3 letras o números, sin espacios"; return@setOnClickListener }
-                if (isNew && p.length < 6) { pass.error = "Mínimo 6 caracteres"; return@setOnClickListener }
-                if (!isNew && p.isNotEmpty() && p.length < 6) { pass.error = "Mínimo 6 caracteres"; return@setOnClickListener }
+                if (isNew && p.length < 4) { pass.error = "Mínimo 4 caracteres"; return@setOnClickListener }
+                if (!isNew && p.isNotEmpty() && p.length < 4) { pass.error = "Mínimo 4 caracteres"; return@setOnClickListener }
                 u.name = n; u.username = un
                 u.role = if (rg.checkedRadioButtonId == 302) "admin" else "agent"
                 if (!isNew && u.id != myId) u.active = active.isChecked
@@ -1274,9 +1334,9 @@ class MainActivity : Activity() {
                     dialog.dismiss()
                     if (isNew) {
                         AlertDialog.Builder(this).setTitle("Usuario creado ✅")
-                            .setMessage("Compártele estos datos para que entre desde su celular:\n\nServidor: ${Prefs.server(this)}\nUsuario: $un\nContraseña: $p")
+                            .setMessage("Datos para entrar:\n\nUsuario: $un\nPIN: $p\n\nSi usará su propio celular, enciende Resumen → ⚙ → Compartir con mi equipo y mándale la dirección.")
                             .setPositiveButton("Enviar por WhatsApp") { _, _ ->
-                                val msg = "Tu acceso al CRM:\nServidor: ${Prefs.server(this)}\nUsuario: $un\nContraseña: $p\n\nInstala la app CRM WhatsApp y entra con estos datos."
+                                val msg = "Tu acceso al CRM:\nUsuario: $un\nPIN: $p"
                                 startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, msg), "Enviar acceso"))
                             }
                             .setNegativeButton("Cerrar", null).show()
@@ -1312,7 +1372,7 @@ class MainActivity : Activity() {
         val box = vbox().apply { setPadding(dp(20), dp(8), dp(20), 0) }
         box.addView(tv("Sesión", 12f, C.MUTED))
         box.addView(tv((me?.name ?: "") + "  ·  " + (if (me?.isAdmin == true) "Administrador" else "Agente"), 15f, C.TEXT, true))
-        box.addView(tv("@" + (me?.username ?: "") + "  ·  " + Prefs.server(this), 12f, C.MUTED))
+        box.addView(tv("@" + (me?.username ?: "") + if (Api.isClient(this)) "  ·  conectado a " + Prefs.server(this) else "  ·  datos en este celular", 12f, C.MUTED))
         val accRow = hbox().apply { setPadding(0, dp(8), 0, dp(6)) }
         box.addView(accRow)
 
@@ -1337,24 +1397,29 @@ class MainActivity : Activity() {
                 render()
             }
             .setNegativeButton("Cancelar", null).create()
-        accRow.addView(btn("🔑 Cambiar contraseña", C.COLUMN, C.TEAL) { dialog.dismiss(); changePassword() }, lp(0, WRAP, 1f).margins(r = dp(6)))
+        accRow.addView(btn("🔑 Cambiar PIN", C.COLUMN, C.TEAL) { dialog.dismiss(); changePassword() }, lp(0, WRAP, 1f).margins(r = dp(6)))
         accRow.addView(btn("Salir", C.RED) {
             dialog.dismiss()
             confirm("¿Cerrar sesión en este celular?") { logout() }
         })
+        if (isAdmin && !Api.isClient(this)) {
+            box.addView(btn("📡 Compartir con mi equipo" + if (ServerService.running) " (encendido)" else "", C.DARK) {
+                dialog.dismiss(); shareDialog()
+            }, 1, lp(MATCH, WRAP).margins(t = dp(4), b = dp(4)))
+        }
         dialog.show()
     }
 
     private fun changePassword() {
         val box = vbox().apply { setPadding(dp(20), dp(8), dp(20), 0) }
-        val cur = input("Contraseña actual", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
-        val nw = input("Nueva contraseña (mínimo 6)", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val cur = input("PIN actual", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val nw = input("Nuevo PIN (mínimo 4)", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
         box.addView(cur); box.addView(nw)
-        AlertDialog.Builder(this).setTitle("Cambiar contraseña").setView(box)
+        AlertDialog.Builder(this).setTitle("Cambiar PIN").setView(box)
             .setPositiveButton("Guardar") { _, _ ->
                 val a = cur.text.toString(); val b = nw.text.toString()
-                if (b.length < 6) { toast("La nueva contraseña debe tener al menos 6 caracteres"); return@setPositiveButton }
-                task({ Api.changePassword(app, a, b) }) { toast("Contraseña actualizada ✅") }
+                if (b.length < 4) { toast("El nuevo PIN debe tener al menos 4 caracteres"); return@setPositiveButton }
+                task({ Api.changePassword(app, a, b) }) { toast("PIN actualizado ✅") }
             }
             .setNegativeButton("Cancelar", null).show()
     }

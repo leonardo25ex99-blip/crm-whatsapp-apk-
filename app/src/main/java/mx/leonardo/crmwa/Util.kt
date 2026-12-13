@@ -49,6 +49,13 @@ object Prefs {
     fun setToken(ctx: Context, v: String) = sp(ctx).edit().putString("token", v).apply()
     fun lastUser(ctx: Context): String = sp(ctx).getString("last_user", "") ?: ""
     fun setLastUser(ctx: Context, v: String) = sp(ctx).edit().putString("last_user", v).apply()
+    /** "local" = este celular guarda los datos; "client" = se conecta al celular principal */
+    fun mode(ctx: Context): String = sp(ctx).getString("mode", "local") ?: "local"
+    fun setMode(ctx: Context, v: String) = sp(ctx).edit().putString("mode", v).apply()
+    fun serverOn(ctx: Context): Boolean = sp(ctx).getBoolean("server_on", false)
+    fun setServerOn(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean("server_on", v).apply()
+    fun serverSecret(ctx: Context): String = sp(ctx).getString("server_secret", "") ?: ""
+    fun setServerSecret(ctx: Context, v: String) = sp(ctx).edit().putString("server_secret", v).apply()
     fun reminders(ctx: Context): String = sp(ctx).getString("reminders", "[]") ?: "[]"
     fun setReminders(ctx: Context, v: String) = sp(ctx).edit().putString("reminders", v).apply()
 }
