@@ -117,6 +117,7 @@ object Remote {
     }
     fun deleteContact(ctx: Context, id: Long) { call(ctx, "DELETE", "/api/contacts/$id") }
     fun markRead(ctx: Context, id: Long) { call(ctx, "POST", "/api/contacts/$id/read", JSONObject()) }
+    fun reply(ctx: Context, id: Long, text: String) { call(ctx, "POST", "/api/contacts/$id/reply", JSONObject().put("text", text)) }
 
     fun logs(ctx: Context, contactId: Long) = Json.list(arr(ctx, "/api/contacts/$contactId/logs")) { Json.log(it) }
     fun addLog(ctx: Context, contactId: Long, kind: String, text: String) {
@@ -156,6 +157,7 @@ object Api {
 
     fun contacts(ctx: Context) = if (isClient(ctx)) Remote.contacts(ctx) else Local.contacts(ctx)
     fun saveContact(ctx: Context, c: Contact, logText: String? = null) = if (isClient(ctx)) Remote.saveContact(ctx, c, logText) else Local.saveContact(ctx, c, logText)
+    fun reply(ctx: Context, id: Long, text: String) = if (isClient(ctx)) Remote.reply(ctx, id, text) else Local.reply(ctx, id, text)
     fun markRead(ctx: Context, id: Long) = if (isClient(ctx)) Remote.markRead(ctx, id) else Local.markRead(ctx, id)
     fun deleteContact(ctx: Context, id: Long) = if (isClient(ctx)) Remote.deleteContact(ctx, id) else Local.deleteContact(ctx, id)
 

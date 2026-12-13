@@ -1061,6 +1061,49 @@ class MainActivity : Activity() {
         main.addView(acts)
         box.addView(main, lp(MATCH, WRAP).margins(b = dp(10)))
 
+        // Contestar desde el CRM (usa la respuesta rápida de la notificación de WhatsApp)
+        val rc = card()
+        rc.addView(tv("CONTESTAR DESDE AQUÍ", 12f, C.MUTED, true))
+        if (c.lastMsg.isNotEmpty()) rc.addView(tv("Último: " + c.lastMsg.take(160), 13f, C.MUTED).apply { setPadding(0, dp(4), 0, dp(4)) })
+        val replyBox = input("Escribe tu respuesta…", "",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES).apply { maxLines = 5 }
+        rc.addView(replyBox)
+        val rr = hbox().apply { setPadding(0, dp(6), 0, 0) }
+        rr.addView(btn("📋 Plantilla", C.COLUMN, C.TEAL) {
+            val ts = Store.templates
+            if (ts.isEmpty()) { toast("No hay plantillas"); return@btn }
+            AlertDialog.Builder(this).setTitle("Insertar plantilla")
+                .setItems(ts.map { it.title }.toTypedArray()) { _, w ->
+                    replyBox.setText(Wa.fill(ts[w].body, c, Store.stageName(c.stageId), Prefs.business(this)))
+                    replyBox.setSelection(replyBox.text.length)
+                }.show()
+        }, lp(0, WRAP, 1f).margins(r = dp(6)))
+        rr.addView(btn("Enviar ➤", C.GREEN) {
+            val t = replyBox.text.toString().trim()
+            if (t.isEmpty()) { replyBox.error = "Escribe algo"; return@btn }
+            task({
+                Api.reply(app, c.id, t)
+                Store.reload(app)
+                Store.logs[c.id] = Api.logs(app, c.id)
+            }, onError = { e ->
+                if (e is ApiError && e.code == 409) {
+                    AlertDialog.Builder(this).setTitle("Contestar en WhatsApp")
+                        .setMessage("Este chat solo se puede contestar desde aquí mientras su aviso de WhatsApp sigue en la barra de notificaciones. ¿Lo abro en WhatsApp con tu mensaje?")
+                        .setPositiveButton("Abrir WhatsApp") { _, _ ->
+                            logLater(c.id, "wa", "Chat abierto")
+                            Wa.open(this, c.phone, t)
+                        }
+                        .setNegativeButton("Cancelar", null).show()
+                }
+            }) {
+                toast("Enviado ✅")
+                render()
+            }
+        }, lp(0, WRAP, 1f))
+        rc.addView(rr)
+        rc.addView(tv("Se envía por tu WhatsApp. Funciona con los chats que tienen aviso de WhatsApp pendiente; si no, te ofrezco abrir el chat.", 11f, C.MUTED).apply { setPadding(0, dp(6), 0, 0) })
+        box.addView(rc, lp(MATCH, WRAP).margins(b = dp(10)))
+
         val stCard = card()
         stCard.addView(tv("ETAPA", 12f, C.MUTED, true))
         val hs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
@@ -1128,7 +1171,7 @@ class MainActivity : Activity() {
             logs.isEmpty() -> hist.addView(tv("Sin actividad todavía", 13f, C.MUTED).apply { setPadding(0, dp(6), 0, 0) })
         }
         logs?.take(150)?.forEach { l ->
-            val icon = when (l.kind) { "wa" -> "💬"; "recibido" -> "📩"; "etapa" -> "➜"; "llamada" -> "📞"; "seguimiento" -> "⏰"; else -> "📝" }
+            val icon = when (l.kind) { "wa" -> "💬"; "recibido" -> "📩"; "enviado" -> "📤"; "etapa" -> "➜"; "llamada" -> "📞"; "seguimiento" -> "⏰"; else -> "📝" }
             val r = vbox().apply { setPadding(0, dp(8), 0, dp(8)) }
             r.addView(tv("$icon  ${l.text}", 14f))
             val who = if (l.userName.isNotEmpty()) "  ·  ${l.userName}" else ""

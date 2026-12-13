@@ -120,7 +120,13 @@ object Wa {
     fun open(act: Activity, phone: String, text: String?) {
         val p = normalize(phone, Prefs.cc(act))
         if (p.length < 8) {
-            Toast.makeText(act, "Número inválido", Toast.LENGTH_SHORT).show(); return
+            val pkg = Prefs.waPkg(act).ifEmpty { "com.whatsapp" }
+            val launch = act.packageManager.getLaunchIntentForPackage(pkg)
+                ?: act.packageManager.getLaunchIntentForPackage("com.whatsapp.w4b")
+                ?: act.packageManager.getLaunchIntentForPackage("com.whatsapp")
+            Toast.makeText(act, "Este cliente no tiene número guardado: búscalo en WhatsApp por su nombre, o agrégale el número.", Toast.LENGTH_LONG).show()
+            if (launch != null) try { act.startActivity(launch) } catch (e: Exception) {}
+            return
         }
         var url = "https://api.whatsapp.com/send?phone=$p"
         if (!text.isNullOrEmpty()) url += "&text=" + Uri.encode(text)

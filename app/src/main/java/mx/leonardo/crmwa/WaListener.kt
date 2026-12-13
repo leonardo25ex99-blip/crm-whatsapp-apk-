@@ -2,6 +2,7 @@ package mx.leonardo.crmwa
 
 import android.app.Notification
 import android.app.Person
+import android.app.RemoteInput
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -10,6 +11,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 /**
@@ -25,6 +27,33 @@ class WaListener : NotificationListenerService() {
             "^(\\d+ (new )?messages?( from \\d+ chats)?|\\d+ mensajes? nuevos?.*|\\d+ mensajes? de \\d+ chats|checking for new messages|buscando mensajes nuevos.*|whatsapp web.*)$",
             RegexOption.IGNORE_CASE
         )
+
+        /** Acción "Responder" de la última notificación de cada cliente (id del contacto → acción). */
+        private val replies = ConcurrentHashMap<Long, Notification.Action>()
+
+        fun canReply(contactId: Long) = replies.containsKey(contactId)
+
+        /** Envía un texto usando la respuesta rápida de WhatsApp. Regresa false si no hay forma. */
+        fun reply(ctx: Context, contactId: Long, text: String): Boolean {
+            val action = replies[contactId] ?: return false
+            val inputs = action.remoteInputs ?: return false
+            return try {
+                val intent = Intent()
+                val results = Bundle()
+                inputs.forEach { results.putCharSequence(it.resultKey, text) }
+                RemoteInput.addResultsToIntent(inputs, intent, results)
+                action.actionIntent.send(ctx, 0, intent)
+                true
+            } catch (e: Exception) {
+                replies.remove(contactId)
+                false
+            }
+        }
+
+        private fun replyAction(n: Notification): Notification.Action? {
+            val all = (n.actions?.toList() ?: emptyList()) + Notification.WearableExtender(n).actions
+            return all.firstOrNull { a -> a.remoteInputs?.any { it.allowFreeFormInput } == true }
+        }
 
         fun isEnabled(ctx: Context): Boolean {
             val flat = Settings.Secure.getString(ctx.contentResolver, "enabled_notification_listeners") ?: return false
@@ -98,14 +127,28 @@ class WaListener : NotificationListenerService() {
         val lastText = seen.getString("x_$key", "") ?: ""
         val fresh = msgs.filter { (t, txt) -> t > lastTs || (t == lastTs && txt != lastText) }
             .filter { (t, txt) -> !(txt == lastText && t - lastTs < 60_000L && arr == null) }
-        if (fresh.isEmpty()) return
+        if (fresh.isEmpty()) {
+            val action = replyAction(n) ?: return
+            val app = applicationContext
+            exec.execute {
+                try {
+                    val tail = phone.takeLast(10)
+                    val c = Local.findForChat(app, phone, title)
+                    if (c != null && (tail.isEmpty() || c.phone.filter { it.isDigit() }.endsWith(tail) || c.name.equals(title, true))) replies[c.id] = action
+                } catch (e: Exception) { }
+            }
+            return
+        }
         val newest = fresh.maxByOrNull { it.first }!!
         seen.edit().putLong("t_$key", maxOf(lastTs, newest.first)).putString("x_$key", newest.second).apply()
 
         val app = applicationContext
+        val action = replyAction(n)
         exec.execute {
             try {
-                fresh.sortedBy { it.first }.forEach { (t, txt) -> Local.incoming(app, phone, title, txt, t) }
+                var cid = 0L
+                fresh.sortedBy { it.first }.forEach { (t, txt) -> cid = Local.incoming(app, phone, title, txt, t) }
+                if (cid > 0 && action != null) replies[cid] = action
                 Reminders.ensureChannel(app)
                 app.sendBroadcast(Intent(ACTION_NEW).setPackage(app.packageName))
             } catch (e: Exception) { }

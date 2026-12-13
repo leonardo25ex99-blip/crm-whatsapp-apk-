@@ -205,6 +205,7 @@ class CrmServer(private val ctx: Context, private val port: Int) {
     }
 
     private val ID = Regex("^/api/(users|stages|contacts|templates|logs)/(\\d+)$")
+    private val REPLY = Regex("^/api/contacts/(\\d+)/reply$")
     private val READ = Regex("^/api/contacts/(\\d+)/read$")
     private val LOGS = Regex("^/api/contacts/(\\d+)/logs$")
 
@@ -230,6 +231,10 @@ class CrmServer(private val ctx: Context, private val port: Int) {
             }
             p == "/api/templates" && m == "GET" -> return Json.array(Local.templates(ctx)) { Json.template(it) }.toString()
             p == "/api/templates" && m == "POST" -> { Local.saveTemplate(ctx, Json.template(b).apply { id = 0 }); return ok() }
+        }
+        REPLY.find(p)?.let { mt ->
+            if (m != "POST") throw ApiError("No encontrado", 404)
+            Local.reply(ctx, mt.groupValues[1].toLong(), b.optString("text")); return ok()
         }
         READ.find(p)?.let { mt ->
             if (m != "POST") throw ApiError("No encontrado", 404)
