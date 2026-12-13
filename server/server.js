@@ -681,4 +681,31 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'Error interno del servidor' });
 });
 
+// ================= Respaldos automáticos =================
+// Si BACKUP_DIR está definido (por ejemplo una carpeta de OneDrive), cada BACKUP_HOURS
+// se guarda una copia completa y segura de la base de datos. Se conservan las últimas BACKUP_KEEP.
+const BACKUP_DIR = process.env.BACKUP_DIR || '';
+const BACKUP_HOURS = Math.max(0.25, Number(process.env.BACKUP_HOURS) || 1);
+const BACKUP_KEEP = Math.max(3, Number(process.env.BACKUP_KEEP) || 72);
+function backup() {
+  if (!BACKUP_DIR) return;
+  try {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    const d = new Date(), z = n => String(n).padStart(2, '0');
+    const name = `crm-${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}.db`;
+    const tmp = path.join(DATA_DIR, 'respaldo-tmp.db');
+    try { fs.unlinkSync(tmp); } catch { }
+    db.exec(`VACUUM INTO '${tmp.replace(/'/g, "''")}'`);     // copia consistente aunque el servidor esté trabajando
+    fs.copyFileSync(tmp, path.join(BACKUP_DIR, name));
+    fs.unlinkSync(tmp);
+    const old = fs.readdirSync(BACKUP_DIR).filter(f => /^crm-\d{8}-\d{4}\.db$/.test(f)).sort();
+    old.slice(0, Math.max(0, old.length - BACKUP_KEEP)).forEach(f => fs.unlinkSync(path.join(BACKUP_DIR, f)));
+    console.log(`Respaldo guardado: ${name}`);
+  } catch (e) { console.error('Error al respaldar:', e.message); }
+}
+if (BACKUP_DIR) {
+  setTimeout(backup, 60_000);
+  setInterval(backup, BACKUP_HOURS * 3600_000);
+}
+
 app.listen(PORT, () => console.log(`CRM WhatsApp escuchando en el puerto ${PORT} (datos en ${DATA_DIR}) · WhatsApp ${waReady() ? 'configurado ✅' : 'SIN configurar'}`));

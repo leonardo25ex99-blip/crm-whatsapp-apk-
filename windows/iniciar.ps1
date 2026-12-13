@@ -80,6 +80,22 @@ if (-not (Test-Path 'config.env')) {
         Write-Host 'Listo: arrancara al iniciar Windows.'
     }
 }
+# ---------- Respaldos automaticos en OneDrive ----------
+$cfgText = Get-Content 'config.env' -Raw
+if ($cfgText -notmatch '(?m)^BACKUP_DIR=') {
+    $od = @($env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+    if ($od) {
+        $bk = Join-Path $od 'CRM-WhatsApp-Respaldos'
+        Add-Content 'config.env' "BACKUP_DIR=$bk"
+        Add-Content 'config.env' 'BACKUP_HOURS=1'
+        Add-Content 'config.env' 'BACKUP_KEEP=72'
+        Write-Host "Respaldos automaticos activados en OneDrive: $bk" -ForegroundColor Green
+    } else {
+        Add-Content 'config.env' 'BACKUP_DIR='
+        Write-Host 'No encontre OneDrive en esta PC: los respaldos automaticos quedan apagados.' -ForegroundColor Yellow
+        Write-Host 'Para activarlos, inicia sesion en OneDrive, borra la linea BACKUP_DIR= de config.env y reinicia.' -ForegroundColor Yellow
+    }
+}
 $cfg = @{}
 Get-Content 'config.env' | ForEach-Object { if ($_ -match '^\s*([A-Z_]+)\s*=\s*(.*)$') { $cfg[$matches[1]] = $matches[2] } }
 if ($cfg['PORT']) { $PORT = [int]$cfg['PORT'] }
@@ -166,6 +182,7 @@ Write-Host '     y suscribete al campo "messages".'
 Write-Host ''
 Write-Host '  IMPORTANTE: esta direccion cambia cada vez que reinicias el servidor.' -ForegroundColor Yellow
 Write-Host '  Si cambia, actualizala en Meta y en la app. Queda guardada en DIRECCION.txt' -ForegroundColor Yellow
+if ($cfg['BACKUP_DIR']) { Write-Host "  Respaldo cada hora en: $($cfg['BACKUP_DIR'])" -ForegroundColor Green }
 if (-not $cfg['WA_TOKEN']) { Write-Host '  Aun no pusiste los datos de WhatsApp: edita config.env y reinicia.' -ForegroundColor Yellow }
 Write-Host ''
 Write-Host '  Deja esta ventana abierta (puedes minimizarla). Para apagar: cierrala.'

@@ -17,7 +17,11 @@ CRM WhatsApp - Servidor para tu PC con Windows
 4. Deja la ventana abierta (puedes minimizarla) y la PC prendida.
 
 Para cambiar los datos de Meta: abre config.env con el Bloc de notas, guarda y reinicia.
-Tus clientes y mensajes se guardan en la carpeta "datos". Respaldala de vez en cuando.
+Tus clientes y mensajes se guardan en la carpeta "datos".
+RESPALDOS: si tu PC tiene OneDrive, cada hora se guarda una copia en
+OneDrive\CRM-WhatsApp-Respaldos (se conservan las ultimas 72, o sea 3 dias).
+Para recuperar: apaga el servidor, copia el respaldo mas reciente a la carpeta "datos",
+renombralo a crm.db (reemplazando el anterior) y vuelve a iniciar.
 
 OJO: con el tunel gratis de Cloudflare la direccion cambia cada vez que reinicias.
 Cuando cambie, actualizala en Meta (webhook) y en la app. Siempre queda en DIRECCION.txt.
