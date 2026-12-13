@@ -270,7 +270,7 @@ class MainActivity : Activity() {
             } catch (e: Exception) { }
             runOnUiThread {
                 quietBusy = false
-                if (!changed || isFinishing) return@runOnUiThread
+                if (!changed || isFinishing || chatId > 0) return@runOnUiThread
                 if (tab == 2 && detailId < 0 && !teamOpen && listBox != null) refreshList() else render()
             }
         }
@@ -596,7 +596,8 @@ class MainActivity : Activity() {
             if (chatId != id) return@task
             chatMsgs.clear(); chatMsgs.addAll(list)
             chatLastId = list.lastOrNull()?.id ?: 0
-            render()
+            redrawBubbles()
+            chatScroll?.post { chatScroll?.fullScroll(View.FOCUS_DOWN) }
         }
     }
 
@@ -721,6 +722,18 @@ class MainActivity : Activity() {
         return row
     }
 
+    /** Vuelve a dibujar solo los globos (no borra lo que estás escribiendo). */
+    private fun redrawBubbles() {
+        val box = chatBox ?: return
+        box.removeAllViews()
+        var lastDay = ""
+        chatMsgs.forEach { m ->
+            val day = Fmt.date(m.ts)
+            if (day != lastDay) { box.addView(dayChip(m.ts)); lastDay = day }
+            box.addView(bubble(m))
+        }
+    }
+
     private fun addMsg(m: Msg) {
         if (chatMsgs.any { it.id == m.id }) return
         chatMsgs.add(m)
@@ -753,7 +766,7 @@ class MainActivity : Activity() {
                     if (i >= 0) { if (chatMsgs[i].status != m.status) { chatMsgs[i] = m; statusChanged = true } }
                     else addMsg(m)
                 }
-                if (statusChanged) render()
+                if (statusChanged) redrawBubbles()
                 if (gotIncoming) quietRefresh()
             }
         }

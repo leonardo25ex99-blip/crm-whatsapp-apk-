@@ -40,11 +40,29 @@ Abre la carpeta en Android Studio y usa **Build → Build APK(s)**. Necesitas JD
 - La app abre el chat con el mensaje ya escrito y tú le das enviar. No manda mensajes automáticos, así que no viola las reglas de WhatsApp.
 - Importar CSV acepta las columnas: `nombre, telefono, etapa, etiquetas, valor, notas`.
 
-## (versión anterior) Usuarios y celular principal
+## Servidor con la API oficial de WhatsApp (Meta)
 
-Todo se guarda en el **celular principal** (SQLite), sin servidor de paga.
+La app se conecta a un servidor (carpeta `server/`, Node.js) que recibe y envía los mensajes por la API oficial de WhatsApp Cloud. Ahí se guardan clientes, usuarios, mensajes, etapas y plantillas.
 
-- **Administrador:** ve a todos los clientes, asigna contactos, edita etapas y plantillas y maneja el equipo (Resumen → 👥 Equipo).
-- **Agente:** solo ve sus clientes. Entra con usuario y PIN.
+### 1. Publicar el servidor en Railway
+1. railway.com → New Project → Deploy from GitHub repo → este repositorio.
+2. En el servicio: Settings → Root Directory = `server`.
+3. Agrega un Volume con mount path `/data`.
+4. Settings → Networking → Generate Domain. Esa es la dirección de tu servidor.
+5. En Variables agrega:
+   - `WA_TOKEN`: token permanente de un usuario del sistema (Meta Business → Usuarios del sistema).
+   - `WA_PHONE_NUMBER_ID`: identificador del número (WhatsApp → Configuración de la API).
+   - `WA_VERIFY_TOKEN`: una palabra secreta que tú inventes.
+   - `WA_WABA_ID`: identificador de la cuenta de WhatsApp Business (para usar plantillas).
+   - `WA_APP_SECRET` (opcional): secreto de la app de Meta, para validar los mensajes.
 
-**Agentes en su propio celular:** en el celular principal ve a Resumen → ⚙ → 📡 Compartir con mi equipo → Encender. Aparece una dirección como `192.168.1.50:8080`. En el celular del agente instala la misma app, toca "Conéctate a él", escribe la dirección y entra con su usuario y PIN. Tienen que estar en la misma red WiFi o conectados al hotspot del celular principal.
+### 2. Conectar el webhook en Meta
+developers.facebook.com → tu app → WhatsApp → Configuración → Webhook:
+- URL de devolución de llamada: `https://TU-DOMINIO/webhook`
+- Token de verificación: el mismo `WA_VERIFY_TOKEN`
+- Suscríbete al campo **messages**.
+
+### 3. Entrar desde la app
+Escribe la dirección del servidor, un usuario y una contraseña. La primera vez quedas como administrador. Luego crea a tus agentes en Resumen → 👥 Equipo.
+
+**Regla de WhatsApp:** puedes contestar libremente dentro de las 24 horas siguientes al último mensaje del cliente. Después, o para escribirle primero, solo se pueden mandar plantillas aprobadas en Meta. La app te avisa y te deja elegirlas.
