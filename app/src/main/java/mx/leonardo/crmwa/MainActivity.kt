@@ -5,8 +5,11 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.content.Context
+import android.content.DialogInterface
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
@@ -18,11 +21,13 @@ import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.widget.ArrayAdapter
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
+import android.widget.ProgressBar
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
@@ -33,6 +38,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
 
@@ -44,19 +50,28 @@ class MainActivity : Activity() {
         val ICONS = listOf("▥", "☰", "⏰", "✉", "◔")
     }
 
-    private lateinit var db: Db
+    private lateinit var app: Context
     private lateinit var content: FrameLayout
     private lateinit var titleView: TextView
     private lateinit var backView: TextView
     private lateinit var actions: LinearLayout
+    private lateinit var progress: ProgressBar
+    private lateinit var nav: LinearLayout
     private val navItems = mutableListOf<LinearLayout>()
+
+    private val exec = Executors.newSingleThreadExecutor()
+    private var busy = 0
+    private var lastRefresh = 0L
 
     private var tab = 0
     private var detailId = -1L
+    private var teamOpen = false
     private var search = ""
     private var tagFilter: String? = null
+    private var ownerFilter: Long? = null
     private var listBox: LinearLayout? = null
     private var pickTarget: Pair<EditText, EditText>? = null
+    private var pendingIntent: Intent? = null
 
     // Difusión (envío uno por uno)
     private var bcQueue = listOf<Long>()
@@ -64,19 +79,22 @@ class MainActivity : Activity() {
     private var bcIndex = 0
     private var bcAwaiting = false
 
+    private val loggedIn get() = Prefs.token(this).isNotEmpty()
+    private val isAdmin get() = Store.isAdmin
+    private val myId get() = Store.me?.id ?: 0L
+
     // =========================================================
     // Ciclo de vida
     // =========================================================
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        db = Db.get(this)
+        app = applicationContext
         Reminders.ensureChannel(this)
         window.statusBarColor = C.DARK
         window.navigationBarColor = C.WHITE
 
         val root = vbox().apply { setBackgroundColor(C.BG) }
 
-        // Encabezado
         val header = hbox().apply {
             setBackgroundColor(C.DARK)
             setPadding(dp(8), dp(10), dp(8), dp(10))
@@ -86,18 +104,25 @@ class MainActivity : Activity() {
             visibility = View.GONE
             setOnClickListener { goBack() }
         }
-        titleView = tv("CRM", 20f, C.WHITE, true).apply { setPadding(dp(8), 0, 0, 0) }
+        titleView = tv("CRM WhatsApp", 20f, C.WHITE, true).apply {
+            setPadding(dp(8), 0, 0, 0); setSingleLine()
+        }
         actions = hbox()
+        progress = ProgressBar(this).apply {
+            isIndeterminate = true
+            indeterminateTintList = ColorStateList.valueOf(C.WHITE)
+            visibility = View.GONE
+        }
         header.addView(backView)
         header.addView(titleView, lp(0, WRAP, 1f))
+        header.addView(progress, lp(dp(22), dp(22)).margins(r = dp(6)))
         header.addView(actions)
         root.addView(header, lp(MATCH, WRAP))
 
         content = FrameLayout(this)
         root.addView(content, lp(MATCH, 0, 1f))
 
-        // Barra inferior
-        val nav = hbox().apply {
+        nav = hbox().apply {
             setBackgroundColor(C.WHITE)
             elevation = dpf(8)
             setPadding(0, dp(6), 0, dp(6))
@@ -106,7 +131,7 @@ class MainActivity : Activity() {
             val item = vbox().apply {
                 gravity = Gravity.CENTER
                 isClickable = true
-                setOnClickListener { detailId = -1; tab = i; render() }
+                setOnClickListener { detailId = -1; teamOpen = false; tab = i; render() }
             }
             item.addView(tv(ICONS[i], 18f, C.MUTED).apply { gravity = Gravity.CENTER })
             item.addView(tv(name, 11f, C.MUTED).apply { gravity = Gravity.CENTER })
@@ -120,13 +145,15 @@ class MainActivity : Activity() {
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
 
+        pendingIntent = intent
         render()
-        handleIntent(intent)
+        if (loggedIn) refresh()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleIntent(intent)
+        pendingIntent = intent
+        if (Store.loaded) processPending()
     }
 
     override fun onResume() {
@@ -134,56 +161,131 @@ class MainActivity : Activity() {
         if (bcAwaiting) {
             bcAwaiting = false
             content.postDelayed({ nextBroadcast() }, 350)
-        } else if (::content.isInitialized && content.childCount > 0) {
-            render()
+        } else if (loggedIn && Store.loaded && System.currentTimeMillis() - lastRefresh > 30_000) {
+            refresh()
         }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        exec.shutdown()
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (detailId >= 0) goBack() else if (tab != 0) { tab = 0; render() } else super.onBackPressed()
+        when {
+            detailId >= 0 || teamOpen -> goBack()
+            tab != 0 && loggedIn -> { tab = 0; render() }
+            else -> super.onBackPressed()
+        }
     }
 
     private fun goBack() {
-        detailId = -1; render()
+        if (detailId >= 0) detailId = -1 else teamOpen = false
+        render()
     }
 
-    private fun handleIntent(i: Intent?) {
-        if (i == null) return
+    // =========================================================
+    // Trabajo en segundo plano
+    // =========================================================
+    private fun setBusy(delta: Int) {
+        busy = (busy + delta).coerceAtLeast(0)
+        progress.visibility = if (busy > 0) View.VISIBLE else View.GONE
+    }
+
+    private fun <T> task(work: () -> T, onError: ((Exception) -> Unit)? = null, done: (T) -> Unit) {
+        setBusy(1)
+        exec.execute {
+            try {
+                val r = work()
+                runOnUiThread { setBusy(-1); if (!isFinishing) done(r) }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    setBusy(-1)
+                    if (isFinishing) return@runOnUiThread
+                    if (e is ApiError && e.code == 401 && loggedIn) {
+                        toast(e.message ?: "Sesión vencida"); logout()
+                    } else {
+                        toast(e.message ?: "Error")
+                        onError?.invoke(e)
+                    }
+                }
+            }
+        }
+    }
+
+    /** Guarda algo en el servidor, recarga todo y vuelve a dibujar. */
+    private fun save(work: () -> Unit, after: (() -> Unit)? = null) {
+        val d = detailId
+        task({
+            work()
+            Store.reload(app)
+            lastRefresh = System.currentTimeMillis()
+            if (d > 0) try { Store.logs[d] = Api.logs(app, d) } catch (e: Exception) {}
+        }) { render(); after?.invoke() }
+    }
+
+    /** Registra algo en el historial sin esperar respuesta. */
+    private fun logLater(contactId: Long, kind: String, text: String) {
+        exec.execute {
+            try { Api.addLog(app, contactId, kind, text) } catch (e: Exception) {}
+            runOnUiThread { Store.logs.remove(contactId) }
+        }
+    }
+
+    private fun refresh() {
+        task({ Store.reload(app); lastRefresh = System.currentTimeMillis() }, onError = { if (!Store.loaded) render() }) {
+            render(); processPending()
+        }
+    }
+
+    private fun logout() {
+        Prefs.setToken(this, "")
+        Store.clear()
+        Reminders.clearAll(this)
+        detailId = -1; teamOpen = false; tab = 0; ownerFilter = null; tagFilter = null; search = ""
+        render()
+    }
+
+    private fun processPending() {
+        val i = pendingIntent ?: return
+        pendingIntent = null
         val cid = i.getLongExtra("contact_id", -1L)
         if (cid > 0) {
             i.removeExtra("contact_id")
-            openDetail(cid); return
+            if (Store.contact(cid) != null) openDetail(cid) else toast("Ese contacto ya no está asignado a ti")
+            return
         }
         if (i.action == Intent.ACTION_SEND) {
-            var name = ""
-            var phone = ""
-            val type = i.type ?: ""
-            if (type.contains("vcard")) {
-                @Suppress("DEPRECATION")
-                val uri = i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-                val fromFile: String? = try {
-                    uri?.let { u -> contentResolver.openInputStream(u)?.use { it.readBytes().toString(Charsets.UTF_8) } }
-                } catch (e: Exception) { null }
-                val txt = fromFile ?: i.getStringExtra(Intent.EXTRA_TEXT) ?: ""
-                for (line in txt.lines()) {
-                    if (line.startsWith("FN:") && name.isEmpty()) name = line.substringAfter("FN:").trim()
-                    if (line.startsWith("TEL") && phone.isEmpty()) phone = line.substringAfterLast(':').trim()
-                }
-            } else {
-                val txt = i.getStringExtra(Intent.EXTRA_TEXT) ?: ""
-                phone = Regex("[+]?[0-9][0-9 ()\\-]{8,}[0-9]").find(txt)?.value ?: ""
-                name = txt.replace(phone, "").lines().firstOrNull { it.isNotBlank() }?.trim()?.take(60) ?: ""
-            }
             i.action = null
-            val existing = db.findByPhone(phone.filter { it.isDigit() })
-            if (existing != null) {
-                toast("Ese número ya está en el CRM")
-                openDetail(existing.id)
-            } else {
-                editContact(Contact(name = name, phone = phone))
-            }
+            handleShare(i)
         }
+    }
+
+    private fun handleShare(i: Intent) {
+        var name = ""
+        var phone = ""
+        val type = i.type ?: ""
+        if (type.contains("vcard")) {
+            @Suppress("DEPRECATION")
+            val uri = i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            val fromFile: String? = try {
+                uri?.let { u -> contentResolver.openInputStream(u)?.use { it.readBytes().toString(Charsets.UTF_8) } }
+            } catch (e: Exception) { null }
+            val txt = fromFile ?: i.getStringExtra(Intent.EXTRA_TEXT) ?: ""
+            for (line in txt.lines()) {
+                if (line.startsWith("FN:") && name.isEmpty()) name = line.substringAfter("FN:").trim()
+                if (line.startsWith("TEL") && phone.isEmpty()) phone = line.substringAfterLast(':').trim()
+            }
+        } else {
+            val txt = i.getStringExtra(Intent.EXTRA_TEXT) ?: ""
+            phone = Regex("[+]?[0-9][0-9 ()\\-]{8,}[0-9]").find(txt)?.value ?: ""
+            name = txt.replace(phone, "").lines().firstOrNull { it.isNotBlank() }?.trim()?.take(60) ?: ""
+        }
+        val existing = Store.findByPhone(phone.filter { it.isDigit() })
+        if (existing != null) {
+            toast("Ese número ya está en tu CRM"); openDetail(existing.id)
+        } else editContact(Contact(name = name, phone = phone))
     }
 
     // =========================================================
@@ -193,6 +295,12 @@ class MainActivity : Activity() {
         content.removeAllViews()
         actions.removeAllViews()
         listBox = null
+        backView.visibility = View.GONE
+
+        if (!loggedIn) { nav.visibility = View.GONE; showLogin(); return }
+        if (!Store.loaded) { nav.visibility = View.GONE; showLoading(); return }
+        nav.visibility = View.VISIBLE
+
         navItems.forEachIndexed { i, item ->
             val color = if (i == tab) C.TEAL else C.MUTED
             (item.getChildAt(0) as TextView).setTextColor(color)
@@ -201,7 +309,7 @@ class MainActivity : Activity() {
             }
         }
         if (detailId >= 0) { showDetail(detailId); return }
-        backView.visibility = View.GONE
+        if (teamOpen) { showTeam(); return }
         when (tab) {
             0 -> showPipeline()
             1 -> showContacts()
@@ -244,16 +352,110 @@ class MainActivity : Activity() {
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 
-    private fun stageMap() = db.stages().associateBy { it.id }
+    private fun stageMap() = Store.stages.associateBy { it.id }
+
+    private fun visibleContacts(): List<Contact> =
+        Store.contacts.filter { ownerFilter == null || it.ownerId == ownerFilter }
+
+    /** Filtro por agente (solo administradores con equipo). */
+    private fun ownerChips(): View? {
+        if (!isAdmin || Store.users.size < 2) return null
+        val hs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val tr = hbox().apply { setPadding(dp(8), dp(8), dp(8), 0) }
+        (listOf<User?>(null) + Store.users.filter { it.active }).forEach { u ->
+            val sel = ownerFilter == u?.id
+            tr.addView(chip(if (u == null) "👥 Todo el equipo" else "👤 " + u.name, C.DARK, sel).apply {
+                textSize = 13f
+                setPadding(dp(12), dp(5), dp(12), dp(5))
+                setOnClickListener { ownerFilter = u?.id; render() }
+            }, lp(WRAP, WRAP).margins(r = dp(6)))
+        }
+        hs.addView(tr)
+        return hs
+    }
+
+    // =========================================================
+    // Inicio de sesión
+    // =========================================================
+    private fun showLogin() {
+        setHeader("CRM WhatsApp")
+        val (_, box) = scrollPage()
+        box.addView(tv("💬", 54f).apply { gravity = Gravity.CENTER; setPadding(0, dp(24), 0, 0) }, lp(MATCH, WRAP))
+        box.addView(tv("Entra a tu CRM", 22f, C.TEXT, true).apply { gravity = Gravity.CENTER }, lp(MATCH, WRAP))
+        box.addView(tv("Tu administrador te da la dirección del servidor, tu usuario y tu contraseña.", 14f, C.MUTED).apply {
+            gravity = Gravity.CENTER; setPadding(dp(16), dp(6), dp(16), dp(16))
+        }, lp(MATCH, WRAP))
+
+        val cv = card()
+        val server = input("Servidor (ej. https://micrm.up.railway.app)", Prefs.server(this).ifEmpty { "https://" },
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val user = input("Usuario", Prefs.lastUser(this), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+        val pass = input("Contraseña", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        cv.addView(tv("Servidor", 12f, C.MUTED)); cv.addView(server)
+        cv.addView(tv("Usuario", 12f, C.MUTED).apply { setPadding(0, dp(8), 0, 0) }); cv.addView(user)
+        cv.addView(tv("Contraseña", 12f, C.MUTED).apply { setPadding(0, dp(8), 0, 0) }); cv.addView(pass)
+        val enter = btn("Entrar", C.GREEN) {
+            var url = server.text.toString().trim().trimEnd('/')
+            val u = user.text.toString().trim().lowercase()
+            val p = pass.text.toString()
+            if (url.length < 8 || url == "https:/" || url == "https:") { server.error = "Escribe la dirección"; return@btn }
+            if (!url.startsWith("http://") && !url.startsWith("https://")) url = "https://$url"
+            if (u.isEmpty()) { user.error = "Escribe tu usuario"; return@btn }
+            if (p.isEmpty()) { pass.error = "Escribe tu contraseña"; return@btn }
+            Prefs.setServer(this, url)
+            task({ Api.needsSetup(app) }) { needs ->
+                if (needs) firstAdmin(u, p) else doLogin(u, p)
+            }
+        }
+        cv.addView(enter, lp(MATCH, WRAP).margins(t = dp(16)))
+        box.addView(cv, lp(MATCH, WRAP))
+    }
+
+    private fun doLogin(u: String, p: String) {
+        task({ Api.login(app, u, p); Store.reload(app); lastRefresh = System.currentTimeMillis() }) {
+            Prefs.setLastUser(this, u)
+            toast("Bienvenido, ${Store.me?.name ?: ""}")
+            render(); processPending()
+        }
+    }
+
+    private fun firstAdmin(u: String, p: String) {
+        val box = vbox().apply { setPadding(dp(20), dp(8), dp(20), 0) }
+        box.addView(tv("Este servidor es nuevo. Vamos a crear el primer administrador con el usuario \"$u\" y la contraseña que escribiste.", 14f, C.MUTED))
+        val name = input("Tu nombre", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS)
+        box.addView(name)
+        AlertDialog.Builder(this).setTitle("Crear administrador").setView(box)
+            .setPositiveButton("Crear") { _, _ ->
+                val n = name.text.toString().trim().ifEmpty { u }
+                task({ Api.setup(app, n, u, p); Store.reload(app) }) {
+                    Prefs.setLastUser(this, u)
+                    toast("Administrador creado ✅"); render()
+                }
+            }
+            .setNegativeButton("Cancelar", null).show()
+    }
+
+    private fun showLoading() {
+        setHeader("CRM WhatsApp")
+        val box = vbox().apply { gravity = Gravity.CENTER; setPadding(dp(24), dp(24), dp(24), dp(24)) }
+        box.addView(tv("Conectando con el servidor…", 16f, C.MUTED).apply { gravity = Gravity.CENTER })
+        box.addView(tv(Prefs.server(this), 12f, C.MUTED).apply { gravity = Gravity.CENTER; setPadding(0, dp(6), 0, dp(20)) })
+        box.addView(btn("Reintentar", C.TEAL) { refresh() }, lp(WRAP, WRAP))
+        box.addView(btn("Cerrar sesión", C.COLUMN, C.TEAL) { logout() }, lp(WRAP, WRAP).margins(t = dp(10)))
+        content.addView(box, FrameLayout.LayoutParams(MATCH, MATCH))
+    }
 
     // =========================================================
     // Embudo (kanban)
     // =========================================================
     private fun showPipeline() {
         setHeader(Prefs.business(this).ifBlank { "Embudo de ventas" })
-        addAction("Etapas") { editStages() }
-        val stages = db.stages()
-        val contacts = db.contacts()
+        addAction("⟳") { refresh() }
+        if (isAdmin) addAction("Etapas") { editStages() }
+        val stages = Store.stages
+        val contacts = visibleContacts()
+        val wrap = vbox()
+        ownerChips()?.let { wrap.addView(it) }
         val hs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val row = hbox().apply {
             gravity = Gravity.TOP
@@ -278,15 +480,14 @@ class MainActivity : Activity() {
             if (list.isEmpty()) inner.addView(tv("Sin contactos", 13f, C.MUTED).apply {
                 gravity = Gravity.CENTER; setPadding(0, dp(20), 0, dp(20))
             })
-            list.forEach { c ->
-                inner.addView(kanbanCard(c, stages, idx), lp(MATCH, WRAP).margins(b = dp(8)))
-            }
+            list.forEach { c -> inner.addView(kanbanCard(c, stages, idx), lp(MATCH, WRAP).margins(b = dp(8))) }
             sv.addView(inner)
             col.addView(sv, lp(MATCH, 0, 1f))
             row.addView(col, lp(dp(270), MATCH).margins(r = dp(8)))
         }
         hs.addView(row, FrameLayout.LayoutParams(WRAP, MATCH))
-        content.addView(hs, FrameLayout.LayoutParams(MATCH, MATCH))
+        wrap.addView(hs, lp(MATCH, 0, 1f))
+        content.addView(wrap, FrameLayout.LayoutParams(MATCH, MATCH))
         addFab { editContact(null) }
     }
 
@@ -294,6 +495,7 @@ class MainActivity : Activity() {
         val cv = card()
         cv.addView(tv(c.name, 15f, C.TEXT, true))
         cv.addView(tv(c.phone, 13f, C.MUTED))
+        if (isAdmin && c.ownerName.isNotEmpty()) cv.addView(tv("👤 " + c.ownerName, 12f, C.TEAL))
         val tags = c.tagList()
         if (tags.isNotEmpty()) {
             val tr = hbox().apply { setPadding(0, dp(4), 0, 0) }
@@ -310,7 +512,7 @@ class MainActivity : Activity() {
 
         val bar = hbox().apply { setPadding(0, dp(8), 0, 0) }
         bar.addView(tv("💬 WhatsApp", 13f, C.TEAL, true).apply {
-            setOnClickListener { Wa.open(this@MainActivity, c.phone, null); db.addLog(c.id, "wa", "Chat abierto") }
+            setOnClickListener { Wa.open(this@MainActivity, c.phone, null); logLater(c.id, "wa", "Chat abierto") }
         }, lp(0, WRAP, 1f))
         if (idx > 0) bar.addView(tv("◀", 16f, C.MUTED, true).apply {
             setPadding(dp(10), 0, dp(10), 0)
@@ -331,15 +533,12 @@ class MainActivity : Activity() {
         return cv
     }
 
-    private fun moveTo(c: Contact, s: Stage) {
+    private fun moveTo(c0: Contact, s: Stage) {
+        val c = Store.contact(c0.id) ?: return
         if (c.stageId == s.id) return
         c.stageId = s.id
-        db.saveContact(c)
-        db.addLog(c.id, "etapa", "Movido a ${s.name}")
-        if (s.kind != 0 && c.followup > 0) {
-            c.followup = 0; db.saveContact(c); Reminders.cancel(this, c.id)
-        }
-        render()
+        if (s.kind != 0) c.followup = 0
+        save({ Api.saveContact(app, c) })
     }
 
     private fun editStages() {
@@ -352,7 +551,7 @@ class MainActivity : Activity() {
 
         fun rebuild() {
             box.removeAllViews()
-            val stages = db.stages()
+            val stages = Store.stages
             stages.forEachIndexed { i, s ->
                 val r = hbox().apply { setPadding(0, dp(6), 0, dp(6)) }
                 r.addView(View(this).apply { background = rounded(s.color, dpf(6)) }, lp(dp(12), dp(12)).margins(r = dp(8)))
@@ -361,23 +560,22 @@ class MainActivity : Activity() {
                 fun icon(t: String, f: () -> Unit) = tv(t, 17f, C.TEAL, true).apply {
                     setPadding(dp(8), dp(2), dp(8), dp(2)); setOnClickListener { f() }
                 }
-                if (i > 0) r.addView(icon("↑") {
-                    val prev = stages[i - 1]
-                    val p = s.position; s.position = prev.position; prev.position = p
-                    if (s.position == prev.position) s.position -= 1
-                    db.updateStage(s); db.updateStage(prev); rebuild()
-                })
-                if (i < stages.size - 1) r.addView(icon("↓") {
-                    val next = stages[i + 1]
-                    val p = s.position; s.position = next.position; next.position = p
-                    if (s.position == next.position) s.position += 1
-                    db.updateStage(s); db.updateStage(next); rebuild()
-                })
+                fun reorder(to: Int) {
+                    val list = stages.toMutableList()
+                    val item = list.removeAt(i)
+                    list.add(to, item)
+                    task({
+                        list.forEachIndexed { pos, st -> if (st.position != pos) { st.position = pos; Api.updateStage(app, st) } }
+                        Store.reload(app)
+                    }) { rebuild() }
+                }
+                if (i > 0) r.addView(icon("↑") { reorder(i - 1) })
+                if (i < stages.size - 1) r.addView(icon("↓") { reorder(i + 1) })
                 r.addView(icon("✎") { stageDialog(s) { rebuild() } })
                 if (stages.size > 1) r.addView(icon("✕") {
                     val target = stages.first { it.id != s.id }
                     confirm("¿Eliminar la etapa \"${s.name}\"? Sus contactos pasarán a \"${target.name}\".") {
-                        db.deleteStage(s.id, target.id); rebuild()
+                        task({ Api.deleteStage(app, s.id, target.id); Store.reload(app) }) { rebuild() }
                     }
                 })
                 box.addView(r)
@@ -385,7 +583,7 @@ class MainActivity : Activity() {
         }
         rebuild()
         dialog.setOnShowListener {
-            dialog.getButton(android.content.DialogInterface.BUTTON_NEUTRAL).setOnClickListener { stageDialog(null) { rebuild() } }
+            dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener { stageDialog(null) { rebuild() } }
         }
         dialog.show()
     }
@@ -404,8 +602,10 @@ class MainActivity : Activity() {
                 val n = name.text.toString().trim()
                 if (n.isEmpty()) return@setPositiveButton
                 val kind = (rg.checkedRadioButtonId - 100).coerceIn(0, 2)
-                if (s == null) db.addStage(n, kind) else { s.name = n; s.kind = kind; db.updateStage(s) }
-                done()
+                task({
+                    if (s == null) Api.addStage(app, n, kind) else Api.updateStage(app, s.copy(name = n, kind = kind))
+                    Store.reload(app)
+                }) { done() }
             }
             .setNegativeButton("Cancelar", null).show()
     }
@@ -418,12 +618,14 @@ class MainActivity : Activity() {
         addAction("Difusión") { startBroadcast(filteredContacts()) }
         addAction("⋮") { v ->
             val pm = PopupMenu(this, v)
-            pm.menu.add(0, 1, 0, "Exportar CSV")
-            pm.menu.add(0, 2, 1, "Importar CSV")
+            pm.menu.add(0, 1, 0, "Actualizar")
+            pm.menu.add(0, 2, 1, "Exportar CSV")
+            pm.menu.add(0, 3, 2, "Importar CSV")
             pm.setOnMenuItemClickListener {
                 when (it.itemId) {
-                    1 -> exportCsv()
-                    2 -> importCsv()
+                    1 -> refresh()
+                    2 -> exportCsv()
+                    3 -> importCsv()
                 }
                 true
             }
@@ -431,6 +633,7 @@ class MainActivity : Activity() {
         }
 
         val wrap = vbox()
+        ownerChips()?.let { wrap.addView(it) }
         val top = vbox().apply { setPadding(dp(12), dp(10), dp(12), dp(4)) }
         val searchBox = EditText(this).apply {
             hint = "🔍  Buscar nombre, teléfono o nota"
@@ -446,7 +649,7 @@ class MainActivity : Activity() {
             })
         }
         top.addView(searchBox, lp(MATCH, WRAP))
-        val tags = db.allTags()
+        val tags = Store.allTags()
         if (tags.isNotEmpty()) {
             val hs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
             val tr = hbox().apply { setPadding(0, dp(8), 0, 0) }
@@ -475,7 +678,7 @@ class MainActivity : Activity() {
 
     private fun filteredContacts(): List<Contact> {
         val q = search.trim().lowercase()
-        return db.contacts().filter { c ->
+        return visibleContacts().filter { c ->
             (tagFilter == null || c.tagList().any { it.equals(tagFilter, true) }) &&
                 (q.isEmpty() || c.name.lowercase().contains(q) || c.phone.contains(q) ||
                     c.notes.lowercase().contains(q) || c.tags.lowercase().contains(q))
@@ -514,6 +717,7 @@ class MainActivity : Activity() {
             if (st != null) append("  ·  ").append(st.name)
         }
         mid.addView(tv(sub, 13f, C.MUTED))
+        if (isAdmin && c.ownerName.isNotEmpty()) mid.addView(tv("👤 " + c.ownerName, 12f, C.TEAL))
         if (c.followup > 0) {
             val late = c.followup < System.currentTimeMillis()
             mid.addView(tv("⏰ " + Fmt.relative(c.followup), 12f, if (late) C.RED else C.ORANGE))
@@ -521,16 +725,16 @@ class MainActivity : Activity() {
         row.addView(mid, lp(0, WRAP, 1f))
         row.addView(tv("💬", 22f).apply {
             setPadding(dp(10), dp(4), dp(10), dp(4))
-            setOnClickListener { Wa.open(this@MainActivity, c.phone, null); db.addLog(c.id, "wa", "Chat abierto") }
+            setOnClickListener { Wa.open(this@MainActivity, c.phone, null); logLater(c.id, "wa", "Chat abierto") }
         })
         return row
     }
 
     private fun editContact(existing: Contact?) {
-        val c = existing ?: Contact()
+        val c = existing?.copy() ?: Contact()
         val isNew = c.id == 0L
-        val stages = db.stages()
-        if (stages.isEmpty()) { toast("Primero crea una etapa"); return }
+        val stages = Store.stages
+        if (stages.isEmpty()) { toast("No hay etapas"); return }
         val box = vbox().apply { setPadding(dp(20), dp(8), dp(20), dp(8)) }
         val name = input("Nombre", c.name, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS)
         val phone = input("Teléfono (10 dígitos o con lada)", c.phone, InputType.TYPE_CLASS_PHONE)
@@ -552,6 +756,22 @@ class MainActivity : Activity() {
             setSelection(if (idx >= 0) idx else 0)
         }
         box.addView(spinner)
+
+        // Asignación (solo administradores)
+        val owners = Store.users.filter { it.active || it.id == c.ownerId }
+        var ownerSpinner: Spinner? = null
+        if (isAdmin && owners.size > 1) {
+            box.addView(tv("Asignado a", 12f, C.MUTED).apply { setPadding(dp(4), dp(10), 0, 0) })
+            val target = if (c.ownerId > 0) c.ownerId else (ownerFilter ?: myId)
+            ownerSpinner = Spinner(this).apply {
+                adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
+                    owners.map { it.name + if (it.isAdmin) " (admin)" else "" })
+                val idx = owners.indexOfFirst { it.id == target }
+                setSelection(if (idx >= 0) idx else 0)
+            }
+            box.addView(ownerSpinner)
+        }
+
         val value = input("Valor del negocio (\$)", if (c.value > 0) c.value.toString() else "",
             InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
         val tags = input("Etiquetas (separadas por coma)", c.tags)
@@ -559,7 +779,7 @@ class MainActivity : Activity() {
             minLines = 2
         }
         box.addView(value); box.addView(tags); box.addView(notes)
-        val existingTags = db.allTags()
+        val existingTags = Store.allTags()
         if (existingTags.isNotEmpty()) {
             val hs = HorizontalScrollView(this)
             val tr = hbox().apply { setPadding(0, dp(4), 0, 0) }
@@ -581,24 +801,24 @@ class MainActivity : Activity() {
             .setNegativeButton("Cancelar", null)
             .create()
         dialog.setOnShowListener {
-            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            val ok = dialog.getButton(DialogInterface.BUTTON_POSITIVE)
+            ok.setOnClickListener {
                 val n = name.text.toString().trim()
                 val p = phone.text.toString().trim()
                 if (n.isEmpty()) { name.error = "Escribe un nombre"; return@setOnClickListener }
                 if (p.count { it.isDigit() } < 8) { phone.error = "Teléfono inválido"; return@setOnClickListener }
-                val dup = db.findByPhone(p.filter { it.isDigit() })
-                if (dup != null && dup.id != c.id) { phone.error = "Ya existe: ${dup.name}"; return@setOnClickListener }
-                val oldStage = c.stageId
                 c.name = n; c.phone = p
                 c.stageId = stages[spinner.selectedItemPosition.coerceIn(0, stages.size - 1)].id
                 c.value = value.text.toString().replace(",", "").toDoubleOrNull() ?: 0.0
                 c.tags = tags.text.toString().split(",").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(", ")
                 c.notes = notes.text.toString().trim()
-                db.saveContact(c)
-                if (isNew) db.addLog(c.id, "nota", "Contacto creado")
-                else if (oldStage != c.stageId) db.addLog(c.id, "etapa", "Movido a ${stages.first { it.id == c.stageId }.name}")
-                dialog.dismiss()
-                if (isNew) openDetail(c.id) else render()
+                ownerSpinner?.let { sp -> c.ownerId = owners[sp.selectedItemPosition.coerceIn(0, owners.size - 1)].id }
+                ok.isEnabled = false
+                task({ val saved = Api.saveContact(app, c); Store.reload(app); saved },
+                    onError = { ok.isEnabled = true }) { saved ->
+                    dialog.dismiss()
+                    if (isNew) openDetail(saved.id) else render()
+                }
             }
         }
         dialog.show()
@@ -608,44 +828,49 @@ class MainActivity : Activity() {
     // Ficha del contacto
     // =========================================================
     private fun openDetail(id: Long) {
-        if (db.contact(id) == null) return
+        if (Store.contact(id) == null) return
+        teamOpen = false
         detailId = id
         render()
+        task({ Api.logs(app, id) }) { list ->
+            Store.logs[id] = list
+            if (detailId == id) render()
+        }
     }
 
     private fun showDetail(id: Long) {
-        val c = db.contact(id)
+        val c = Store.contact(id)
         if (c == null) { detailId = -1; render(); return }
-        val stages = db.stages()
+        val stages = Store.stages
         val st = stages.firstOrNull { it.id == c.stageId }
         backView.visibility = View.VISIBLE
         setHeader(c.name)
         addAction("✎") { editContact(c) }
-        addAction("🗑") {
+        if (isAdmin) addAction("🗑") {
             confirm("¿Eliminar a ${c.name} y todo su historial?") {
-                Reminders.cancel(this, c.id); db.deleteContact(c.id); detailId = -1; render()
+                detailId = -1
+                save({ Api.deleteContact(app, c.id) })
             }
         }
         val (_, box) = scrollPage()
 
-        // Tarjeta principal
         val main = card()
         main.addView(tv(c.name, 22f, C.TEXT, true))
         main.addView(tv(c.phone, 15f, C.MUTED))
-        main.addView(tv("Cliente desde " + Fmt.date(c.created), 12f, C.MUTED))
+        val since = "Cliente desde " + Fmt.date(c.created) + if (c.ownerName.isNotEmpty()) "  ·  👤 ${c.ownerName}" else ""
+        main.addView(tv(since, 12f, C.MUTED))
         val acts = hbox().apply { setPadding(0, dp(12), 0, 0) }
         acts.addView(btn("💬 WhatsApp", C.GREEN) {
-            Wa.open(this, c.phone, null); db.addLog(c.id, "wa", "Chat abierto")
+            Wa.open(this, c.phone, null); logLater(c.id, "wa", "Chat abierto")
         }, lp(0, WRAP, 1f).margins(r = dp(6)))
         acts.addView(btn("✉ Plantilla", C.TEAL) { chooseTemplate(c) }, lp(0, WRAP, 1f).margins(r = dp(6)))
         acts.addView(btn("📞", C.COLUMN, C.TEAL) {
-            db.addLog(c.id, "llamada", "Llamada")
+            logLater(c.id, "llamada", "Llamada")
             startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + c.phone.filter { it.isDigit() || it == '+' })))
         })
         main.addView(acts)
         box.addView(main, lp(MATCH, WRAP).margins(b = dp(10)))
 
-        // Etapa
         val stCard = card()
         stCard.addView(tv("ETAPA", 12f, C.MUTED, true))
         val hs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
@@ -660,7 +885,6 @@ class MainActivity : Activity() {
         hs.addView(sr); stCard.addView(hs)
         box.addView(stCard, lp(MATCH, WRAP).margins(b = dp(10)))
 
-        // Seguimiento
         val fu = card()
         fu.addView(tv("PRÓXIMO SEGUIMIENTO", 12f, C.MUTED, true))
         if (c.followup > 0) {
@@ -669,6 +893,8 @@ class MainActivity : Activity() {
                 setPadding(0, dp(6), 0, 0)
             })
         } else fu.addView(tv("Sin seguimiento programado", 14f, C.MUTED).apply { setPadding(0, dp(6), 0, 0) })
+        if (c.ownerId != myId && c.ownerName.isNotEmpty())
+            fu.addView(tv("El aviso le llegará a ${c.ownerName}", 12f, C.MUTED))
         val q = hbox().apply { setPadding(0, dp(10), 0, 0) }
         listOf("Mañana" to 1, "3 días" to 3, "1 semana" to 7).forEach { (label, days) ->
             q.addView(btn(label, C.COLUMN, C.TEAL) {
@@ -681,14 +907,10 @@ class MainActivity : Activity() {
         fu.addView(q)
         val q2 = hbox().apply { setPadding(0, dp(6), 0, 0) }
         q2.addView(btn("📅 Elegir fecha", C.TEAL) { pickDateTime(c) }, lp(0, WRAP, 1f).margins(r = dp(4)))
-        if (c.followup > 0) q2.addView(btn("✓ Hecho", C.GREEN) {
-            db.addLog(c.id, "seguimiento", "Seguimiento completado")
-            setFollowup(c, 0)
-        }, lp(0, WRAP, 1f))
+        if (c.followup > 0) q2.addView(btn("✓ Hecho", C.GREEN) { setFollowup(c, 0, done = true) }, lp(0, WRAP, 1f))
         fu.addView(q2)
         box.addView(fu, lp(MATCH, WRAP).margins(b = dp(10)))
 
-        // Datos
         val data = card()
         data.addView(tv("DATOS", 12f, C.MUTED, true))
         data.addView(tv("Valor: " + if (c.value > 0) Fmt.money(c.value) else "—", 15f).apply { setPadding(0, dp(6), 0, 0) })
@@ -702,7 +924,6 @@ class MainActivity : Activity() {
         if (st != null && st.kind == 1) data.addView(tv("✅ Venta ganada", 14f, C.GREEN, true).apply { setPadding(0, dp(8), 0, 0) })
         box.addView(data, lp(MATCH, WRAP).margins(b = dp(10)))
 
-        // Historial
         val hist = card()
         val hh = hbox()
         hh.addView(tv("HISTORIAL", 12f, C.MUTED, true), lp(0, WRAP, 1f))
@@ -711,29 +932,36 @@ class MainActivity : Activity() {
             setOnClickListener { addNote(c) }
         })
         hist.addView(hh)
-        val logs = db.logs(c.id)
-        if (logs.isEmpty()) hist.addView(tv("Sin actividad todavía", 13f, C.MUTED).apply { setPadding(0, dp(6), 0, 0) })
-        logs.take(100).forEach { l ->
+        val logs = Store.logs[c.id]
+        when {
+            logs == null -> hist.addView(tv("Cargando…", 13f, C.MUTED).apply { setPadding(0, dp(6), 0, 0) })
+            logs.isEmpty() -> hist.addView(tv("Sin actividad todavía", 13f, C.MUTED).apply { setPadding(0, dp(6), 0, 0) })
+        }
+        logs?.take(150)?.forEach { l ->
             val icon = when (l.kind) { "wa" -> "💬"; "etapa" -> "➜"; "llamada" -> "📞"; "seguimiento" -> "⏰"; else -> "📝" }
             val r = vbox().apply { setPadding(0, dp(8), 0, dp(8)) }
             r.addView(tv("$icon  ${l.text}", 14f))
-            r.addView(tv(Fmt.dateTime(l.ts), 11f, C.MUTED).apply { setPadding(dp(24), 0, 0, 0) })
-            r.setOnLongClickListener { confirm("¿Borrar esta entrada del historial?") { db.deleteLog(l.id); render() }; true }
+            val who = if (l.userName.isNotEmpty()) "  ·  ${l.userName}" else ""
+            r.addView(tv(Fmt.dateTime(l.ts) + who, 11f, C.MUTED).apply { setPadding(dp(24), 0, 0, 0) })
+            if (isAdmin) r.setOnLongClickListener {
+                confirm("¿Borrar esta entrada del historial?") { save({ Api.deleteLog(app, l.id) }) }; true
+            }
             hist.addView(View(this).apply { setBackgroundColor(C.LINE) }, lp(MATCH, 1))
             hist.addView(r)
         }
         box.addView(hist, lp(MATCH, WRAP))
     }
 
-    private fun setFollowup(c: Contact, ms: Long) {
+    private fun setFollowup(c0: Contact, ms: Long, done: Boolean = false) {
+        val c = Store.contact(c0.id) ?: return
         c.followup = ms
-        db.saveContact(c)
-        if (ms > 0) {
-            Reminders.schedule(this, c)
-            db.addLog(c.id, "seguimiento", "Seguimiento para " + Fmt.dateTime(ms))
-            toast("Te aviso: " + Fmt.relative(ms))
-        } else Reminders.cancel(this, c.id)
-        render()
+        save({
+            Api.saveContact(app, c)
+            when {
+                done -> Api.addLog(app, c.id, "seguimiento", "Seguimiento completado")
+                ms > 0 -> Api.addLog(app, c.id, "seguimiento", "Seguimiento para " + Fmt.dateTime(ms))
+            }
+        }) { if (ms > 0) toast("Aviso: " + Fmt.relative(ms)) }
     }
 
     private fun pickDateTime(c: Contact) {
@@ -755,20 +983,19 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("Nueva nota").setView(box)
             .setPositiveButton("Guardar") { _, _ ->
                 val t = et.text.toString().trim()
-                if (t.isNotEmpty()) { db.addLog(c.id, "nota", t); render() }
+                if (t.isNotEmpty()) save({ Api.addLog(app, c.id, "nota", t) })
             }
             .setNegativeButton("Cancelar", null).show()
     }
 
     private fun chooseTemplate(c: Contact) {
-        val ts = db.templates()
-        if (ts.isEmpty()) { toast("No tienes plantillas"); return }
-        val stName = db.stages().firstOrNull { it.id == c.stageId }?.name ?: ""
+        val ts = Store.templates
+        if (ts.isEmpty()) { toast("No hay plantillas"); return }
         AlertDialog.Builder(this).setTitle("Enviar plantilla")
             .setItems(ts.map { it.title }.toTypedArray()) { _, w ->
                 val t = ts[w]
-                val msg = Wa.fill(t.body, c, stName, Prefs.business(this))
-                db.addLog(c.id, "wa", "Plantilla enviada: ${t.title}")
+                val msg = Wa.fill(t.body, c, Store.stageName(c.stageId), Prefs.business(this))
+                logLater(c.id, "wa", "Plantilla enviada: ${t.title}")
                 Wa.open(this, c.phone, msg)
             }.show()
     }
@@ -778,10 +1005,13 @@ class MainActivity : Activity() {
     // =========================================================
     private fun showAgenda() {
         setHeader("Seguimientos")
+        addAction("⟳") { refresh() }
+        val wrapChips = ownerChips()
         val (_, box) = scrollPage()
+        wrapChips?.let { box.addView(it) }
         val now = System.currentTimeMillis()
         val endToday = Fmt.startOfDay(now) + 86_400_000L
-        val all = db.contacts().filter { it.followup > 0 }.sortedBy { it.followup }
+        val all = visibleContacts().filter { it.followup > 0 }.sortedBy { it.followup }
         val stages = stageMap()
         val groups = listOf(
             Triple("Vencidos", C.RED, all.filter { it.followup < now }),
@@ -789,7 +1019,7 @@ class MainActivity : Activity() {
             Triple("Próximos", C.TEAL, all.filter { it.followup >= endToday })
         )
         if (all.isEmpty()) {
-            box.addView(tv("No tienes seguimientos pendientes.\n\nAbre un contacto y programa cuándo volver a escribirle; la app te avisará con una notificación.", 15f, C.MUTED).apply {
+            box.addView(tv("No hay seguimientos pendientes.\n\nAbre un contacto y programa cuándo volver a escribirle; la app te avisará con una notificación.", 15f, C.MUTED).apply {
                 gravity = Gravity.CENTER; setPadding(dp(16), dp(60), dp(16), 0)
             })
             return
@@ -799,13 +1029,10 @@ class MainActivity : Activity() {
             box.addView(tv("$title (${list.size})", 14f, color, true).apply { setPadding(dp(4), dp(10), 0, dp(6)) })
             list.forEach { c ->
                 val r = card()
-                val top = hbox()
-                val left = vbox()
-                left.addView(tv(c.name, 15f, C.TEXT, true))
-                left.addView(tv(Fmt.dateTime(c.followup) + "  ·  " + (stages[c.stageId]?.name ?: ""), 12f, color))
-                if (c.notes.isNotBlank()) left.addView(tv(c.notes.take(80), 13f, C.MUTED))
-                top.addView(left, lp(0, WRAP, 1f))
-                r.addView(top)
+                r.addView(tv(c.name, 15f, C.TEXT, true))
+                r.addView(tv(Fmt.dateTime(c.followup) + "  ·  " + (stages[c.stageId]?.name ?: ""), 12f, color))
+                if (isAdmin && c.ownerName.isNotEmpty()) r.addView(tv("👤 " + c.ownerName, 12f, C.TEAL))
+                if (c.notes.isNotBlank()) r.addView(tv(c.notes.take(80), 13f, C.MUTED))
                 val bar = hbox().apply { setPadding(0, dp(8), 0, 0) }
                 bar.addView(btn("💬 Escribir", C.GREEN) { chooseTemplate(c) }, lp(0, WRAP, 1f).margins(r = dp(4)))
                 bar.addView(btn("+1 día", C.COLUMN, C.TEAL) {
@@ -814,9 +1041,7 @@ class MainActivity : Activity() {
                     }
                     setFollowup(c, cal.timeInMillis)
                 }, lp(0, WRAP, 1f).margins(r = dp(4)))
-                bar.addView(btn("✓", C.TEAL) {
-                    db.addLog(c.id, "seguimiento", "Seguimiento completado"); setFollowup(c, 0)
-                })
+                bar.addView(btn("✓", C.TEAL) { setFollowup(c, 0, done = true) })
                 r.addView(bar)
                 r.setOnClickListener { openDetail(c.id) }
                 box.addView(r, lp(MATCH, WRAP).margins(b = dp(8)))
@@ -833,24 +1058,28 @@ class MainActivity : Activity() {
         box.addView(tv("Variables: {nombre}  {primer_nombre}  {valor}  {etapa}  {negocio}", 12f, C.MUTED).apply {
             setPadding(dp(4), 0, 0, dp(10))
         })
-        db.templates().forEach { t ->
+        Store.templates.forEach { t ->
             val c = card()
             c.addView(tv(t.title, 15f, C.TEXT, true))
             c.addView(tv(t.body, 14f, C.MUTED).apply { setPadding(0, dp(4), 0, 0) })
-            c.setOnClickListener { editTemplate(t) }
-            c.setOnLongClickListener {
-                confirm("¿Eliminar la plantilla \"${t.title}\"?") { db.deleteTemplate(t.id); render() }; true
+            if (isAdmin) {
+                c.setOnClickListener { editTemplate(t) }
+                c.setOnLongClickListener {
+                    confirm("¿Eliminar la plantilla \"${t.title}\"?") { save({ Api.deleteTemplate(app, t.id) }) }; true
+                }
             }
             box.addView(c, lp(MATCH, WRAP).margins(b = dp(8)))
         }
-        box.addView(tv("Mantén presionada una plantilla para eliminarla.", 12f, C.MUTED).apply {
-            gravity = Gravity.CENTER; setPadding(0, dp(8), 0, 0)
-        })
-        addFab { editTemplate(null) }
+        box.addView(tv(
+            if (isAdmin) "Toca para editar. Mantén presionada para eliminar. Todo el equipo ve estas plantillas."
+            else "Solo un administrador puede crear o cambiar plantillas.",
+            12f, C.MUTED
+        ).apply { gravity = Gravity.CENTER; setPadding(0, dp(8), 0, 0) })
+        if (isAdmin) addFab { editTemplate(null) }
     }
 
     private fun editTemplate(t: Template?) {
-        val tpl = t ?: Template()
+        val tpl = t?.copy() ?: Template()
         val box = vbox().apply { setPadding(dp(20), dp(8), dp(20), 0) }
         val title = input("Título (ej. Precios)", tpl.title)
         val body = input("Mensaje", tpl.body,
@@ -868,7 +1097,8 @@ class MainActivity : Activity() {
             .setPositiveButton("Guardar") { _, _ ->
                 val ti = title.text.toString().trim(); val b = body.text.toString().trim()
                 if (ti.isEmpty() || b.isEmpty()) { toast("Faltan datos"); return@setPositiveButton }
-                tpl.title = ti; tpl.body = b; db.saveTemplate(tpl); render()
+                tpl.title = ti; tpl.body = b
+                save({ Api.saveTemplate(app, tpl) })
             }
             .setNegativeButton("Cancelar", null).show()
     }
@@ -878,10 +1108,13 @@ class MainActivity : Activity() {
     // =========================================================
     private fun showSummary() {
         setHeader("Resumen")
-        addAction("Ajustes") { settings() }
+        if (isAdmin) addAction("👥 Equipo") { teamOpen = true; render() }
+        addAction("⚙") { settings() }
+        val wrapChips = ownerChips()
         val (_, box) = scrollPage()
-        val stages = db.stages()
-        val contacts = db.contacts()
+        wrapChips?.let { box.addView(it, lp(MATCH, WRAP).margins(b = dp(8))) }
+        val stages = Store.stages
+        val contacts = visibleContacts()
         val now = System.currentTimeMillis()
         val wonIds = stages.filter { it.kind == 1 }.map { it.id }.toSet()
         val lostIds = stages.filter { it.kind == 2 }.map { it.id }.toSet()
@@ -909,6 +1142,31 @@ class MainActivity : Activity() {
         pair(stat("En proceso", Fmt.money(open.sumOf { it.value }), C.ORANGE), stat("Ventas ganadas", Fmt.money(won.sumOf { it.value }), C.GREEN))
         pair(stat("Cierre (ganados vs perdidos)", "$conv %", C.TEAL), stat("Seguimientos vencidos", overdue.toString(), if (overdue > 0) C.RED else C.TEXT))
 
+        // Desempeño por agente (admin, viendo a todo el equipo)
+        if (isAdmin && ownerFilter == null && Store.users.size > 1) {
+            val tc = card()
+            tc.addView(tv("POR AGENTE", 12f, C.MUTED, true).apply { setPadding(0, 0, 0, dp(8)) })
+            val head = hbox()
+            head.addView(tv("Agente", 12f, C.MUTED), lp(0, WRAP, 1.4f))
+            head.addView(tv("Clientes", 12f, C.MUTED).apply { gravity = Gravity.END }, lp(0, WRAP, 0.8f))
+            head.addView(tv("Ganado", 12f, C.MUTED).apply { gravity = Gravity.END }, lp(0, WRAP, 1.2f))
+            head.addView(tv("Vencidos", 12f, C.MUTED).apply { gravity = Gravity.END }, lp(0, WRAP, 0.8f))
+            tc.addView(head)
+            Store.users.forEach { u ->
+                val mine = Store.contacts.filter { it.ownerId == u.id }
+                val r = hbox().apply { setPadding(0, dp(6), 0, dp(6)) }
+                r.addView(tv(u.name + if (!u.active) " (inactivo)" else "", 14f, C.TEXT, true), lp(0, WRAP, 1.4f))
+                r.addView(tv(mine.size.toString(), 14f).apply { gravity = Gravity.END }, lp(0, WRAP, 0.8f))
+                r.addView(tv(Fmt.money(mine.filter { it.stageId in wonIds }.sumOf { it.value }), 13f, C.GREEN).apply { gravity = Gravity.END }, lp(0, WRAP, 1.2f))
+                val od = mine.count { it.followup in 1 until now }
+                r.addView(tv(od.toString(), 14f, if (od > 0) C.RED else C.TEXT).apply { gravity = Gravity.END }, lp(0, WRAP, 0.8f))
+                r.setOnClickListener { ownerFilter = u.id; render() }
+                tc.addView(View(this).apply { setBackgroundColor(C.LINE) }, lp(MATCH, 1))
+                tc.addView(r)
+            }
+            box.addView(tc, lp(MATCH, WRAP).margins(b = dp(10)))
+        }
+
         val sc = card()
         sc.addView(tv("CONTACTOS POR ETAPA", 12f, C.MUTED, true).apply { setPadding(0, 0, 0, dp(8)) })
         val max = stages.maxOfOrNull { s -> contacts.count { it.stageId == s.id } }?.coerceAtLeast(1) ?: 1
@@ -928,7 +1186,7 @@ class MainActivity : Activity() {
         val tagCard = card()
         tagCard.addView(tv("ETIQUETAS MÁS USADAS", 12f, C.MUTED, true).apply { setPadding(0, 0, 0, dp(8)) })
         val tagCount = contacts.flatMap { it.tagList() }.groupingBy { it }.eachCount().entries.sortedByDescending { it.value }.take(8)
-        if (tagCount.isEmpty()) tagCard.addView(tv("Aún no usas etiquetas", 13f, C.MUTED))
+        if (tagCount.isEmpty()) tagCard.addView(tv("Aún no hay etiquetas", 13f, C.MUTED))
         tagCount.forEach { (t, n) ->
             val r = hbox().apply { setPadding(0, dp(3), 0, dp(3)) }
             r.addView(tv(t, 14f), lp(0, WRAP, 1f)); r.addView(tv(n.toString(), 14f, C.TEXT, true))
@@ -937,11 +1195,130 @@ class MainActivity : Activity() {
         box.addView(tagCard, lp(MATCH, WRAP))
     }
 
+    // =========================================================
+    // Equipo: usuarios y administradores (solo admin)
+    // =========================================================
+    private fun showTeam() {
+        if (!isAdmin) { teamOpen = false; render(); return }
+        backView.visibility = View.VISIBLE
+        setHeader("Equipo")
+        val (_, box) = scrollPage()
+        box.addView(tv("Los administradores ven a todos los clientes, asignan contactos, editan etapas y plantillas y manejan el equipo. Los agentes solo ven los clientes que tienen asignados.", 13f, C.MUTED).apply {
+            setPadding(dp(4), 0, dp(4), dp(10))
+        })
+        Store.users.forEach { u ->
+            val cv = card()
+            val r = hbox()
+            val initial = u.name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+            r.addView(tv(initial, 18f, C.WHITE, true).apply {
+                gravity = Gravity.CENTER
+                background = rounded(if (u.isAdmin) C.DARK else C.TEAL, dpf(21))
+            }, lp(dp(42), dp(42)).margins(r = dp(12)))
+            val mid = vbox()
+            mid.addView(tv(u.name + if (u.id == myId) " (tú)" else "", 15f, C.TEXT, true))
+            mid.addView(tv("@" + u.username + "  ·  " + Store.contacts.count { it.ownerId == u.id } + " clientes", 13f, C.MUTED))
+            r.addView(mid, lp(0, WRAP, 1f))
+            val badges = vbox().apply { gravity = Gravity.END }
+            badges.addView(chip(if (u.isAdmin) "Administrador" else "Agente", if (u.isAdmin) C.DARK else C.TEAL, u.isAdmin))
+            if (!u.active) badges.addView(chip("Desactivado", C.RED), lp(WRAP, WRAP).margins(t = dp(4)))
+            r.addView(badges)
+            cv.addView(r)
+            cv.setOnClickListener { editUser(u) }
+            if (u.id != myId) cv.setOnLongClickListener { deleteUser(u); true }
+            box.addView(cv, lp(MATCH, WRAP).margins(b = dp(8)))
+        }
+        box.addView(tv("Toca un usuario para editarlo. Mantén presionado para eliminarlo.", 12f, C.MUTED).apply {
+            gravity = Gravity.CENTER; setPadding(0, dp(8), 0, 0)
+        })
+        addFab { editUser(null) }
+    }
+
+    private fun editUser(existing: User?) {
+        val u = existing?.copy() ?: User()
+        val isNew = u.id == 0L
+        val box = vbox().apply { setPadding(dp(20), dp(8), dp(20), dp(8)) }
+        val name = input("Nombre completo", u.name, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS)
+        val user = input("Usuario para entrar (sin espacios)", u.username, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+        val pass = input(if (isNew) "Contraseña (mínimo 6)" else "Nueva contraseña (vacío = no cambiar)", "",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+        box.addView(name); box.addView(user); box.addView(pass)
+        box.addView(tv("Rol", 12f, C.MUTED).apply { setPadding(dp(4), dp(10), 0, 0) })
+        val rg = RadioGroup(this)
+        rg.addView(RadioButton(this).apply { text = "Agente: solo ve sus clientes"; id = 301; isChecked = !u.isAdmin })
+        rg.addView(RadioButton(this).apply { text = "Administrador: ve y controla todo"; id = 302; isChecked = u.isAdmin })
+        box.addView(rg)
+        val active = CheckBox(this).apply { text = "Puede entrar (activo)"; isChecked = u.active }
+        if (!isNew && u.id != myId) box.addView(active)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (isNew) "Nuevo usuario" else "Editar usuario")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Guardar", null)
+            .setNegativeButton("Cancelar", null)
+            .create()
+        dialog.setOnShowListener {
+            val ok = dialog.getButton(DialogInterface.BUTTON_POSITIVE)
+            ok.setOnClickListener {
+                val n = name.text.toString().trim()
+                val un = user.text.toString().trim().lowercase()
+                val p = pass.text.toString()
+                if (n.isEmpty()) { name.error = "Escribe el nombre"; return@setOnClickListener }
+                if (!Regex("^[a-z0-9._-]{3,40}$").matches(un)) { user.error = "Mínimo 3 letras o números, sin espacios"; return@setOnClickListener }
+                if (isNew && p.length < 6) { pass.error = "Mínimo 6 caracteres"; return@setOnClickListener }
+                if (!isNew && p.isNotEmpty() && p.length < 6) { pass.error = "Mínimo 6 caracteres"; return@setOnClickListener }
+                u.name = n; u.username = un
+                u.role = if (rg.checkedRadioButtonId == 302) "admin" else "agent"
+                if (!isNew && u.id != myId) u.active = active.isChecked
+                ok.isEnabled = false
+                task({ Api.saveUser(app, u, p.ifEmpty { null }); Store.reload(app) }, onError = { ok.isEnabled = true }) {
+                    dialog.dismiss()
+                    if (isNew) {
+                        AlertDialog.Builder(this).setTitle("Usuario creado ✅")
+                            .setMessage("Compártele estos datos para que entre desde su celular:\n\nServidor: ${Prefs.server(this)}\nUsuario: $un\nContraseña: $p")
+                            .setPositiveButton("Enviar por WhatsApp") { _, _ ->
+                                val msg = "Tu acceso al CRM:\nServidor: ${Prefs.server(this)}\nUsuario: $un\nContraseña: $p\n\nInstala la app CRM WhatsApp y entra con estos datos."
+                                startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, msg), "Enviar acceso"))
+                            }
+                            .setNegativeButton("Cerrar", null).show()
+                    }
+                    if (u.id == myId && u.role != "admin") { teamOpen = false }
+                    render()
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun deleteUser(u: User) {
+        val others = Store.users.filter { it.id != u.id && it.active }
+        if (others.isEmpty()) { toast("No hay a quién pasarle sus clientes"); return }
+        val count = Store.contacts.count { it.ownerId == u.id }
+        val names = others.map { it.name + if (it.isAdmin) " (admin)" else "" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Eliminar a ${u.name}: ¿a quién pasan sus $count clientes?")
+            .setItems(names) { _, w ->
+                confirm("¿Eliminar a ${u.name}? Sus clientes pasarán a ${others[w].name}. Si solo quieres que ya no entre, mejor desactívalo.") {
+                    save({ Api.deleteUser(app, u.id, others[w].id) })
+                }
+            }
+            .setNegativeButton("Cancelar", null).show()
+    }
+
+    // =========================================================
+    // Ajustes y cuenta
+    // =========================================================
     private fun settings() {
+        val me = Store.me
         val box = vbox().apply { setPadding(dp(20), dp(8), dp(20), 0) }
+        box.addView(tv("Sesión", 12f, C.MUTED))
+        box.addView(tv((me?.name ?: "") + "  ·  " + (if (me?.isAdmin == true) "Administrador" else "Agente"), 15f, C.TEXT, true))
+        box.addView(tv("@" + (me?.username ?: "") + "  ·  " + Prefs.server(this), 12f, C.MUTED))
+        val accRow = hbox().apply { setPadding(0, dp(8), 0, dp(6)) }
+        box.addView(accRow)
+
         val biz = input("Nombre de tu negocio", Prefs.business(this))
         val cc = input("Lada de país (México = 52)", Prefs.cc(this), InputType.TYPE_CLASS_NUMBER)
-        box.addView(tv("Negocio", 12f, C.MUTED)); box.addView(biz)
+        box.addView(tv("Negocio", 12f, C.MUTED).apply { setPadding(0, dp(10), 0, 0) }); box.addView(biz)
         box.addView(tv("Lada para números de 10 dígitos", 12f, C.MUTED).apply { setPadding(0, dp(10), 0, 0) }); box.addView(cc)
         box.addView(tv("Abrir mensajes con", 12f, C.MUTED).apply { setPadding(0, dp(10), 0, 0) })
         val pkgs = listOf("" to "Preguntar / automático", "com.whatsapp" to "WhatsApp", "com.whatsapp.w4b" to "WhatsApp Business")
@@ -951,16 +1328,33 @@ class MainActivity : Activity() {
             rg.addView(RadioButton(this).apply { text = label; id = 200 + i; isChecked = p == cur })
         }
         box.addView(rg)
-        box.addView(tv("Tus datos se guardan solo en este celular. Usa Contactos → ⋮ → Exportar CSV para respaldarlos.", 12f, C.MUTED).apply {
-            setPadding(0, dp(12), 0, 0)
-        })
-        AlertDialog.Builder(this).setTitle("Ajustes").setView(ScrollView(this).apply { addView(box) })
+        val dialog = AlertDialog.Builder(this).setTitle("Ajustes").setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Guardar") { _, _ ->
                 Prefs.setBusiness(this, biz.text.toString().trim())
                 Prefs.setCc(this, cc.text.toString().filter { it.isDigit() }.ifEmpty { "52" })
                 val idx = (rg.checkedRadioButtonId - 200).coerceIn(0, pkgs.size - 1)
                 Prefs.setWaPkg(this, pkgs[idx].first)
                 render()
+            }
+            .setNegativeButton("Cancelar", null).create()
+        accRow.addView(btn("🔑 Cambiar contraseña", C.COLUMN, C.TEAL) { dialog.dismiss(); changePassword() }, lp(0, WRAP, 1f).margins(r = dp(6)))
+        accRow.addView(btn("Salir", C.RED) {
+            dialog.dismiss()
+            confirm("¿Cerrar sesión en este celular?") { logout() }
+        })
+        dialog.show()
+    }
+
+    private fun changePassword() {
+        val box = vbox().apply { setPadding(dp(20), dp(8), dp(20), 0) }
+        val cur = input("Contraseña actual", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val nw = input("Nueva contraseña (mínimo 6)", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        box.addView(cur); box.addView(nw)
+        AlertDialog.Builder(this).setTitle("Cambiar contraseña").setView(box)
+            .setPositiveButton("Guardar") { _, _ ->
+                val a = cur.text.toString(); val b = nw.text.toString()
+                if (b.length < 6) { toast("La nueva contraseña debe tener al menos 6 caracteres"); return@setPositiveButton }
+                task({ Api.changePassword(app, a, b) }) { toast("Contraseña actualizada ✅") }
             }
             .setNegativeButton("Cancelar", null).show()
     }
@@ -970,8 +1364,8 @@ class MainActivity : Activity() {
     // =========================================================
     private fun startBroadcast(list: List<Contact>) {
         if (list.isEmpty()) { toast("No hay contactos en esta lista"); return }
-        val ts = db.templates()
-        if (ts.isEmpty()) { toast("Crea una plantilla primero"); return }
+        val ts = Store.templates
+        if (ts.isEmpty()) { toast("No hay plantillas"); return }
         val scope = if (tagFilter != null) "con la etiqueta \"$tagFilter\"" else "de la lista actual"
         AlertDialog.Builder(this).setTitle("Difusión a ${list.size} contacto(s) $scope")
             .setItems(ts.map { it.title }.toTypedArray()) { _, w ->
@@ -984,23 +1378,22 @@ class MainActivity : Activity() {
     private fun nextBroadcast() {
         val t = bcTemplate ?: return
         if (bcIndex >= bcQueue.size) {
-            toast("Difusión terminada ✅"); bcTemplate = null; render(); return
+            toast("Difusión terminada ✅"); bcTemplate = null; refresh(); return
         }
-        val c = db.contact(bcQueue[bcIndex])
+        val c = Store.contact(bcQueue[bcIndex])
         if (c == null) { bcIndex++; nextBroadcast(); return }
-        val stName = db.stages().firstOrNull { it.id == c.stageId }?.name ?: ""
-        val msg = Wa.fill(t.body, c, stName, Prefs.business(this))
+        val msg = Wa.fill(t.body, c, Store.stageName(c.stageId), Prefs.business(this))
         AlertDialog.Builder(this)
             .setTitle("Difusión ${bcIndex + 1} de ${bcQueue.size}")
             .setMessage("Para: ${c.name}\n\n$msg")
             .setCancelable(false)
             .setPositiveButton("Abrir WhatsApp") { _, _ ->
-                db.addLog(c.id, "wa", "Difusión: ${t.title}")
+                logLater(c.id, "wa", "Difusión: ${t.title}")
                 bcIndex++; bcAwaiting = true
                 Wa.open(this, c.phone, msg)
             }
             .setNeutralButton("Saltar") { _, _ -> bcIndex++; nextBroadcast() }
-            .setNegativeButton("Terminar") { _, _ -> bcTemplate = null; render() }
+            .setNegativeButton("Terminar") { _, _ -> bcTemplate = null; refresh() }
             .show()
     }
 
@@ -1015,8 +1408,9 @@ class MainActivity : Activity() {
     }
 
     private fun importCsv() {
+        val who = if (isAdmin) "Quedarán asignados a ti; después puedes reasignarlos." else "Quedarán asignados a ti."
         AlertDialog.Builder(this).setTitle("Importar CSV")
-            .setMessage("Columnas: nombre, telefono, etapa, etiquetas, valor, notas.\nLa primera fila puede ser el encabezado. Los teléfonos repetidos se omiten.")
+            .setMessage("Columnas: nombre, telefono, etapa, etiquetas, valor, notas.\nLa primera fila puede ser el encabezado. Los teléfonos repetidos se omiten.\n\n$who")
             .setPositiveButton("Elegir archivo") { _, _ ->
                 val i = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                     .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("text/csv", "text/comma-separated-values", "text/plain", "application/csv", "application/vnd.ms-excel"))
@@ -1042,26 +1436,33 @@ class MainActivity : Activity() {
         val iTags = col("etiqueta", "tag")
         val iValue = col("valor", "value", "monto")
         val iNotes = col("nota", "note")
-        val stages = db.stages()
-        var added = 0; var skipped = 0
-        for (r in data) {
-            fun g(i: Int) = if (i in r.indices) r[i].trim() else ""
-            val name = g(iName); val phone = g(iPhone)
-            if (name.isEmpty() || phone.count { it.isDigit() } < 8 || db.findByPhone(phone.filter { it.isDigit() }) != null) {
-                skipped++; continue
+        val stages = Store.stages
+        val me = myId
+        toast("Importando ${data.size} filas…")
+        task({
+            var added = 0; var skipped = 0
+            for (r in data) {
+                fun g(i: Int) = if (i in r.indices) r[i].trim() else ""
+                val name = g(iName); val phone = g(iPhone)
+                if (name.isEmpty() || phone.count { it.isDigit() } < 8) { skipped++; continue }
+                val stName = g(iStage)
+                val st = stages.firstOrNull { it.name.equals(stName, true) } ?: stages.first()
+                val c = Contact(
+                    name = name, phone = phone, stageId = st.id, tags = g(iTags), ownerId = me,
+                    value = g(iValue).replace("$", "").replace(",", "").toDoubleOrNull() ?: 0.0, notes = g(iNotes)
+                )
+                try { Api.saveContact(app, c, "Importado desde CSV"); added++ } catch (e: ApiError) {
+                    if (e.code == 409 || e.code == 400) skipped++ else throw e
+                }
             }
-            val stName = g(iStage)
-            val st = stages.firstOrNull { it.name.equals(stName, true) } ?: stages.first()
-            val c = Contact(
-                name = name, phone = phone, stageId = st.id, tags = g(iTags),
-                value = g(iValue).replace("$", "").replace(",", "").toDoubleOrNull() ?: 0.0, notes = g(iNotes)
-            )
-            db.saveContact(c); db.addLog(c.id, "nota", "Importado desde CSV"); added++
+            Store.reload(app)
+            added to skipped
+        }) { (added, skipped) ->
+            AlertDialog.Builder(this).setTitle("Importación lista")
+                .setMessage("Agregados: $added\nOmitidos (repetidos o sin teléfono): $skipped")
+                .setPositiveButton("OK", null).show()
+            render()
         }
-        AlertDialog.Builder(this).setTitle("Importación lista")
-            .setMessage("Agregados: $added\nOmitidos (repetidos o sin teléfono): $skipped")
-            .setPositiveButton("OK", null).show()
-        render()
     }
 
     @Deprecated("Deprecated in Java")
@@ -1089,7 +1490,7 @@ class MainActivity : Activity() {
             REQ_EXPORT -> {
                 try {
                     contentResolver.openOutputStream(uri)?.use {
-                        it.write(Csv.export(db.contacts(), db.stages()).toByteArray(Charsets.UTF_8))
+                        it.write(Csv.export(filteredContacts(), Store.stages).toByteArray(Charsets.UTF_8))
                     }
                     toast("Respaldo guardado ✅")
                 } catch (e: Exception) { toast("Error al guardar") }

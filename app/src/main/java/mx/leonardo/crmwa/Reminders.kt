@@ -11,7 +11,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import org.json.JSONArray
+import org.json.JSONObject
 
+/**
+ * Avisos de seguimiento. Solo se programan para los contactos asignados
+ * al usuario de este celular. Se guarda una copia para reprogramarlos
+ * después de reiniciar el teléfono.
+ */
 object Reminders {
     const val CHANNEL = "seguimientos"
 
@@ -26,40 +33,66 @@ object Reminders {
         }
     }
 
-    private fun pending(ctx: Context, id: Long): PendingIntent =
+    private fun pending(ctx: Context, id: Long, name: String, notes: String): PendingIntent =
         PendingIntent.getBroadcast(
             ctx, id.toInt(),
-            Intent(ctx, ReminderReceiver::class.java).putExtra("id", id),
+            Intent(ctx, ReminderReceiver::class.java)
+                .putExtra("id", id).putExtra("name", name).putExtra("notes", notes),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-    fun schedule(ctx: Context, c: Contact) {
+    private fun schedule(ctx: Context, id: Long, name: String, notes: String, at: Long) {
         val am = ctx.getSystemService(AlarmManager::class.java)
-        val pi = pending(ctx, c.id)
-        if (c.followup <= System.currentTimeMillis()) {
-            am.cancel(pi); return
-        }
-        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, c.followup, pi)
+        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending(ctx, id, name, notes))
     }
 
-    fun cancel(ctx: Context, id: Long) {
-        ctx.getSystemService(AlarmManager::class.java).cancel(pending(ctx, id))
+    private fun cancel(ctx: Context, id: Long) {
+        ctx.getSystemService(AlarmManager::class.java).cancel(pending(ctx, id, "", ""))
     }
 
-    fun rescheduleAll(ctx: Context) {
+    /** Deja programados exactamente los seguimientos futuros de esta lista. */
+    @Synchronized
+    fun sync(ctx: Context, mine: List<Contact>) {
         val now = System.currentTimeMillis()
-        Db.get(ctx).contacts().filter { it.followup > now }.forEach { schedule(ctx, it) }
+        val future = mine.filter { it.followup > now }
+        val old = try { JSONArray(Prefs.reminders(ctx)) } catch (e: Exception) { JSONArray() }
+        val keep = future.map { it.id }.toSet()
+        for (i in 0 until old.length()) {
+            val id = old.getJSONObject(i).optLong("id")
+            if (id !in keep) cancel(ctx, id)
+        }
+        val out = JSONArray()
+        future.forEach { c ->
+            schedule(ctx, c.id, c.name, c.notes, c.followup)
+            out.put(JSONObject().put("id", c.id).put("name", c.name).put("notes", c.notes.take(200)).put("at", c.followup))
+        }
+        Prefs.setReminders(ctx, out.toString())
+    }
+
+    fun rescheduleSaved(ctx: Context) {
+        val now = System.currentTimeMillis()
+        val arr = try { JSONArray(Prefs.reminders(ctx)) } catch (e: Exception) { return }
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val at = o.optLong("at")
+            if (at > now) schedule(ctx, o.optLong("id"), o.optString("name"), o.optString("notes"), at)
+        }
+    }
+
+    fun clearAll(ctx: Context) {
+        sync(ctx, emptyList())
     }
 }
 
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
         if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
-            Reminders.rescheduleAll(ctx); return
+            Reminders.rescheduleSaved(ctx); return
         }
         val id = intent.getLongExtra("id", -1L)
-        val c = Db.get(ctx).contact(id) ?: return
-        if (c.followup == 0L) return
+        if (id <= 0) return
+        val name = intent.getStringExtra("name") ?: "Cliente"
+        val notes = intent.getStringExtra("notes") ?: ""
         if (Build.VERSION.SDK_INT >= 33 &&
             ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) return
@@ -72,10 +105,10 @@ class ReminderReceiver : BroadcastReceiver() {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val text = if (c.notes.isNotBlank()) c.notes.take(120) else "Toca para ver el contacto y escribirle"
+        val text = if (notes.isNotBlank()) notes.take(120) else "Toca para ver el contacto y escribirle"
         val n = Notification.Builder(ctx, Reminders.CHANNEL)
             .setSmallIcon(android.R.drawable.stat_notify_chat)
-            .setContentTitle("Seguimiento: ${c.name}")
+            .setContentTitle("Seguimiento: $name")
             .setContentText(text)
             .setStyle(Notification.BigTextStyle().bigText(text))
             .setContentIntent(open)

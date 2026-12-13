@@ -43,6 +43,14 @@ object Prefs {
     fun setWaPkg(ctx: Context, v: String) = sp(ctx).edit().putString("wa_pkg", v).apply()
     fun business(ctx: Context): String = sp(ctx).getString("business", "") ?: ""
     fun setBusiness(ctx: Context, v: String) = sp(ctx).edit().putString("business", v).apply()
+    fun server(ctx: Context): String = sp(ctx).getString("server", "") ?: ""
+    fun setServer(ctx: Context, v: String) = sp(ctx).edit().putString("server", v).apply()
+    fun token(ctx: Context): String = sp(ctx).getString("token", "") ?: ""
+    fun setToken(ctx: Context, v: String) = sp(ctx).edit().putString("token", v).apply()
+    fun lastUser(ctx: Context): String = sp(ctx).getString("last_user", "") ?: ""
+    fun setLastUser(ctx: Context, v: String) = sp(ctx).edit().putString("last_user", v).apply()
+    fun reminders(ctx: Context): String = sp(ctx).getString("reminders", "[]") ?: "[]"
+    fun setReminders(ctx: Context, v: String) = sp(ctx).edit().putString("reminders", v).apply()
 }
 
 object Fmt {
@@ -122,12 +130,12 @@ object Csv {
 
     fun export(contacts: List<Contact>, stages: List<Stage>): String {
         val sb = StringBuilder("﻿")
-        sb.append("nombre,telefono,etapa,etiquetas,valor,seguimiento,notas,creado\n")
+        sb.append("nombre,telefono,etapa,etiquetas,valor,seguimiento,notas,creado,asignado\n")
         for (c in contacts) {
             val st = stages.firstOrNull { it.id == c.stageId }?.name ?: ""
             val row = listOf(
                 c.name, c.phone, st, c.tags, c.value.toString(),
-                if (c.followup > 0) Fmt.dateTime(c.followup) else "", c.notes, Fmt.date(c.created)
+                if (c.followup > 0) Fmt.dateTime(c.followup) else "", c.notes, Fmt.date(c.created), c.ownerName
             )
             sb.append(row.joinToString(",") { esc(it) }).append('\n')
         }
