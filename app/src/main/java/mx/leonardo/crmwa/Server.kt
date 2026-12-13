@@ -267,6 +267,7 @@ class CrmServer(private val ctx: Context, private val port: Int) {
                 "PUT templates" -> { Local.saveTemplate(ctx, Json.template(b).apply { this.id = rid }); return ok() }
                 "DELETE templates" -> { Local.deleteTemplate(ctx, rid); return ok() }
                 "DELETE logs" -> { Local.deleteLog(ctx, rid); return ok() }
+                else -> {}
             }
         }
         throw ApiError("No encontrado", 404)
