@@ -22,12 +22,14 @@ object Json {
         .put("id", c.id).put("name", c.name).put("phone", c.phone).put("stageId", c.stageId)
         .put("tags", c.tags).put("notes", c.notes).put("value", c.value).put("followup", c.followup)
         .put("ownerId", c.ownerId).put("ownerName", c.ownerName).put("created", c.created).put("updated", c.updated)
+        .put("unread", c.unread).put("lastMsg", c.lastMsg).put("lastMsgAt", c.lastMsgAt)
 
     fun contact(o: JSONObject) = Contact(
         id = o.optLong("id"), name = o.optString("name"), phone = o.optString("phone"),
         stageId = o.optLong("stageId"), tags = o.optString("tags"), notes = o.optString("notes"),
         value = o.optDouble("value", 0.0), followup = o.optLong("followup"),
         ownerId = o.optLong("ownerId"), ownerName = o.optString("ownerName"),
+        unread = o.optInt("unread"), lastMsg = o.optString("lastMsg"), lastMsgAt = o.optLong("lastMsgAt"),
         created = o.optLong("created", System.currentTimeMillis()), updated = o.optLong("updated", System.currentTimeMillis())
     )
 
@@ -114,6 +116,7 @@ object Remote {
         return Json.contact(if (c.id == 0L) obj(ctx, "POST", "/api/contacts", b) else obj(ctx, "PUT", "/api/contacts/${c.id}", b))
     }
     fun deleteContact(ctx: Context, id: Long) { call(ctx, "DELETE", "/api/contacts/$id") }
+    fun markRead(ctx: Context, id: Long) { call(ctx, "POST", "/api/contacts/$id/read", JSONObject()) }
 
     fun logs(ctx: Context, contactId: Long) = Json.list(arr(ctx, "/api/contacts/$contactId/logs")) { Json.log(it) }
     fun addLog(ctx: Context, contactId: Long, kind: String, text: String) {
@@ -153,6 +156,7 @@ object Api {
 
     fun contacts(ctx: Context) = if (isClient(ctx)) Remote.contacts(ctx) else Local.contacts(ctx)
     fun saveContact(ctx: Context, c: Contact, logText: String? = null) = if (isClient(ctx)) Remote.saveContact(ctx, c, logText) else Local.saveContact(ctx, c, logText)
+    fun markRead(ctx: Context, id: Long) = if (isClient(ctx)) Remote.markRead(ctx, id) else Local.markRead(ctx, id)
     fun deleteContact(ctx: Context, id: Long) = if (isClient(ctx)) Remote.deleteContact(ctx, id) else Local.deleteContact(ctx, id)
 
     fun logs(ctx: Context, id: Long) = if (isClient(ctx)) Remote.logs(ctx, id) else Local.logs(ctx, id)

@@ -23,6 +23,9 @@ data class Contact(
     var followup: Long = 0,
     var ownerId: Long = 0,
     var ownerName: String = "",
+    var unread: Int = 0,
+    var lastMsg: String = "",
+    var lastMsgAt: Long = 0,
     var created: Long = System.currentTimeMillis(),
     var updated: Long = System.currentTimeMillis()
 ) {
@@ -46,7 +49,7 @@ data class User(
 class ApiError(message: String, val code: Int) : Exception(message)
 
 /** Base de datos local (SQLite) en el celular. */
-class LocalDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "crm.db", null, 2) {
+class LocalDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "crm.db", null, 3) {
     companion object {
         @Volatile private var inst: LocalDb? = null
         fun get(ctx: Context): LocalDb =
@@ -66,7 +69,7 @@ class LocalDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "crm.db"
     override fun onCreate(db: SQLiteDatabase) {
         createUsers(db)
         db.execSQL("CREATE TABLE stages(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, position INTEGER NOT NULL, color INTEGER NOT NULL, kind INTEGER NOT NULL DEFAULT 0)")
-        db.execSQL("CREATE TABLE contacts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, phone TEXT NOT NULL, stage_id INTEGER NOT NULL, tags TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', value REAL NOT NULL DEFAULT 0, followup INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, updated INTEGER NOT NULL, owner_id INTEGER)")
+        db.execSQL("CREATE TABLE contacts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, phone TEXT NOT NULL, stage_id INTEGER NOT NULL, tags TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', value REAL NOT NULL DEFAULT 0, followup INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, updated INTEGER NOT NULL, owner_id INTEGER, unread INTEGER NOT NULL DEFAULT 0, last_msg TEXT NOT NULL DEFAULT '', last_msg_at INTEGER NOT NULL DEFAULT 0)")
         db.execSQL("CREATE TABLE templates(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL)")
         db.execSQL("CREATE TABLE logs(id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL, ts INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, user_id INTEGER)")
         db.execSQL("CREATE INDEX idx_logs_contact ON logs(contact_id)")
@@ -93,6 +96,11 @@ class LocalDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "crm.db"
             createUsers(db)
             db.execSQL("ALTER TABLE contacts ADD COLUMN owner_id INTEGER")
             db.execSQL("ALTER TABLE logs ADD COLUMN user_id INTEGER")
+        }
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE contacts ADD COLUMN unread INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE contacts ADD COLUMN last_msg TEXT NOT NULL DEFAULT ''")
+            db.execSQL("ALTER TABLE contacts ADD COLUMN last_msg_at INTEGER NOT NULL DEFAULT 0")
         }
     }
 }
@@ -320,6 +328,7 @@ object Local {
         id = c.lng("id"), name = c.str("name"), phone = c.str("phone"), stageId = c.lng("stage_id"),
         tags = c.str("tags"), notes = c.str("notes"), value = c.getDouble(c.getColumnIndexOrThrow("value")),
         followup = c.lng("followup"), ownerId = c.lng("owner_id"), ownerName = c.str("owner_name"),
+        unread = c.getInt(c.getColumnIndexOrThrow("unread")), lastMsg = c.str("last_msg"), lastMsgAt = c.lng("last_msg_at"),
         created = c.lng("created"), updated = c.lng("updated")
     )
 
@@ -360,7 +369,7 @@ object Local {
         if (name.isEmpty()) fail("Escribe un nombre.")
         if (digits(phone).length < 8) fail("Teléfono inválido.")
         val tail = digits(phone).takeLast(10)
-        val dup = allContacts(ctx).firstOrNull { it.id != c.id && digits(it.phone).takeLast(10) == tail }
+        val dup = allContacts(ctx).firstOrNull { it.id != c.id && digits(it.phone).length >= 8 && digits(it.phone).takeLast(10) == tail }
         if (dup != null) fail("Ese número ya está registrado: ${dup.name}" + if (dup.ownerName.isNotEmpty()) " (asignado a ${dup.ownerName})" else "", 409)
         val stages = stages(ctx)
         val stageId = stages.firstOrNull { it.id == c.stageId }?.id ?: stages.first().id
@@ -387,6 +396,64 @@ object Local {
         if (stageId != old.stageId) insertLog(ctx, old.id, me.id, "etapa", "Movido a ${stages.first { it.id == stageId }.name}")
         if (ownerId != old.ownerId) insertLog(ctx, old.id, me.id, "nota", "Asignado a ${userById(ctx, ownerId)?.name ?: "?"}")
         return contactById(ctx, old.id)!!
+    }
+
+    fun markRead(ctx: Context, id: Long) {
+        visible(ctx, id)
+        db(ctx).execSQL("UPDATE contacts SET unread=0 WHERE id=?", arrayOf<Any>(id))
+    }
+
+    /** ¿A quién se le asigna un chat nuevo? -1 = repartir entre agentes; 0 = primer admin; otro = ese usuario. */
+    private fun leadOwner(ctx: Context): Long? {
+        val all = db(ctx).rawQuery("SELECT * FROM users WHERE active=1 ORDER BY id", null).all { readUser(it) }
+        if (all.isEmpty()) return null
+        val firstAdmin = all.firstOrNull { it.isAdmin }?.id ?: all.first().id
+        val pref = Prefs.leadOwner(ctx)
+        if (pref == -1L) {
+            val agents = all.filter { !it.isAdmin }
+            if (agents.isEmpty()) return firstAdmin
+            val i = Prefs.nextRoundRobin(ctx) % agents.size
+            return agents[i].id
+        }
+        if (pref > 0 && all.any { it.id == pref }) return pref
+        return firstAdmin
+    }
+
+    /**
+     * Llega un mensaje de WhatsApp (leído de la notificación). No requiere sesión.
+     * Busca al cliente por número (o por nombre si no hay número); si no existe, lo crea.
+     */
+    @Synchronized
+    fun incoming(ctx: Context, phone: String, name: String, text: String, ts: Long): Long {
+        val d = db(ctx)
+        val digitsPhone = digits(phone)
+        val all = allContacts(ctx)
+        var c = if (digitsPhone.length >= 8) all.firstOrNull { digits(it.phone).takeLast(10) == digitsPhone.takeLast(10) } else null
+        if (c == null) c = all.firstOrNull { it.name.equals(name, true) }
+        val id: Long
+        if (c == null) {
+            val stage = stages(ctx).firstOrNull() ?: return 0
+            val t = now()
+            id = d.insert("contacts", null, ContentValues().apply {
+                put("name", name.take(120)); put("phone", if (digitsPhone.length >= 8) "+$digitsPhone" else "")
+                put("stage_id", stage.id); put("tags", ""); put("notes", if (digitsPhone.length >= 8) "" else "Sin número: agrégalo al editar")
+                put("value", 0.0); put("followup", 0); put("created", t); put("updated", t)
+                leadOwner(ctx)?.let { put("owner_id", it) }
+            })
+            insertLog(ctx, id, null, "nota", "Nuevo chat desde WhatsApp")
+        } else {
+            id = c.id
+            if (c.phone.isBlank() && digitsPhone.length >= 8)
+                d.execSQL("UPDATE contacts SET phone=? WHERE id=?", arrayOf<Any>("+$digitsPhone", id))
+        }
+        d.insert("logs", null, ContentValues().apply {
+            put("contact_id", id); put("ts", ts); put("kind", "recibido"); put("text", text.take(2000))
+        })
+        d.execSQL(
+            "UPDATE contacts SET unread=unread+1, last_msg=?, last_msg_at=?, updated=? WHERE id=?",
+            arrayOf<Any>(text.take(300), ts, now(), id)
+        )
+        return id
     }
 
     fun deleteContact(ctx: Context, id: Long) {
@@ -471,6 +538,10 @@ object Store {
     }
 
     fun contact(id: Long): Contact? = contacts.firstOrNull { it.id == id }?.copy()
+
+    /** Cambia si cambió algo visible (para refrescar la pantalla solo cuando hace falta). */
+    fun signature(): Long = contacts.fold(contacts.size.toLong()) { acc, c -> acc * 31 + c.updated + c.unread + c.lastMsgAt + c.stageId } +
+        stages.size * 7L + templates.size * 13L + users.size * 17L
 
     fun allTags(): List<String> = contacts.flatMap { it.tagList() }.distinctBy { it.lowercase() }.sortedBy { it.lowercase() }
 

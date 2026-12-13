@@ -56,6 +56,13 @@ object Prefs {
     fun setServerOn(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean("server_on", v).apply()
     fun serverSecret(ctx: Context): String = sp(ctx).getString("server_secret", "") ?: ""
     fun setServerSecret(ctx: Context, v: String) = sp(ctx).edit().putString("server_secret", v).apply()
+    fun leadOwner(ctx: Context): Long = sp(ctx).getLong("lead_owner", 0L)
+    fun setLeadOwner(ctx: Context, v: Long) = sp(ctx).edit().putLong("lead_owner", v).apply()
+    @Synchronized fun nextRoundRobin(ctx: Context): Int {
+        val i = sp(ctx).getInt("rr", 0)
+        sp(ctx).edit().putInt("rr", i + 1).apply()
+        return i
+    }
     fun reminders(ctx: Context): String = sp(ctx).getString("reminders", "[]") ?: "[]"
     fun setReminders(ctx: Context, v: String) = sp(ctx).edit().putString("reminders", v).apply()
 }

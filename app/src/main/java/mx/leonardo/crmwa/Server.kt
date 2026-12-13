@@ -205,6 +205,7 @@ class CrmServer(private val ctx: Context, private val port: Int) {
     }
 
     private val ID = Regex("^/api/(users|stages|contacts|templates|logs)/(\\d+)$")
+    private val READ = Regex("^/api/contacts/(\\d+)/read$")
     private val LOGS = Regex("^/api/contacts/(\\d+)/logs$")
 
     private fun ok() = JSONObject().put("ok", true).toString()
@@ -229,6 +230,10 @@ class CrmServer(private val ctx: Context, private val port: Int) {
             }
             p == "/api/templates" && m == "GET" -> return Json.array(Local.templates(ctx)) { Json.template(it) }.toString()
             p == "/api/templates" && m == "POST" -> { Local.saveTemplate(ctx, Json.template(b).apply { id = 0 }); return ok() }
+        }
+        READ.find(p)?.let { mt ->
+            if (m != "POST") throw ApiError("No encontrado", 404)
+            Local.markRead(ctx, mt.groupValues[1].toLong()); return ok()
         }
         LOGS.find(p)?.let { mt ->
             val cid = mt.groupValues[1].toLong()

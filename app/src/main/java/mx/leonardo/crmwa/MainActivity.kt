@@ -46,8 +46,8 @@ class MainActivity : Activity() {
         const val REQ_PICK = 10
         const val REQ_EXPORT = 11
         const val REQ_IMPORT = 12
-        val TABS = listOf("Embudo", "Contactos", "Agenda", "Plantillas", "Resumen")
-        val ICONS = listOf("▥", "☰", "⏰", "✉", "◔")
+        val TABS = listOf("Mensajes", "Embudo", "Contactos", "Agenda", "Plantillas", "Resumen")
+        val ICONS = listOf("✆", "▥", "☰", "⏰", "✉", "◔")
     }
 
     private lateinit var app: Context
@@ -134,7 +134,7 @@ class MainActivity : Activity() {
                 setOnClickListener { detailId = -1; teamOpen = false; tab = i; render() }
             }
             item.addView(tv(ICONS[i], 18f, C.MUTED).apply { gravity = Gravity.CENTER })
-            item.addView(tv(name, 11f, C.MUTED).apply { gravity = Gravity.CENTER })
+            item.addView(tv(name, 10f, C.MUTED).apply { gravity = Gravity.CENTER; setSingleLine() })
             navItems.add(item)
             nav.addView(item, lp(0, WRAP, 1f))
         }
@@ -159,8 +159,30 @@ class MainActivity : Activity() {
         if (Store.loaded) processPending()
     }
 
+    // Mensajes nuevos en tiempo real: aviso del lector de notificaciones + revisión periódica
+    private val newMsgReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: Context?, i: Intent?) { quietRefresh() }
+    }
+    private val poller = object : Runnable {
+        override fun run() {
+            quietRefresh()
+            content.postDelayed(this, if (Api.isClient(this@MainActivity)) 8_000L else 20_000L)
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        try { unregisterReceiver(newMsgReceiver) } catch (e: Exception) {}
+        content.removeCallbacks(poller)
+    }
+
     override fun onResume() {
         super.onResume()
+        val f = android.content.IntentFilter(WaListener.ACTION_NEW)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(newMsgReceiver, f, Context.RECEIVER_NOT_EXPORTED)
+        else registerReceiver(newMsgReceiver, f)
+        content.removeCallbacks(poller)
+        content.postDelayed(poller, 8_000L)
         if (bcAwaiting) {
             bcAwaiting = false
             content.postDelayed({ nextBroadcast() }, 350)
@@ -233,6 +255,32 @@ class MainActivity : Activity() {
         exec.execute {
             try { Api.addLog(app, contactId, kind, text) } catch (e: Exception) {}
             runOnUiThread { Store.logs.remove(contactId) }
+        }
+    }
+
+    private var quietBusy = false
+
+    /** Recarga sin mensajes de error; solo redibuja si algo cambió. */
+    private fun quietRefresh() {
+        if (!loggedIn || !Store.loaded || quietBusy || bcTemplate != null) return
+        quietBusy = true
+        val before = Store.signature()
+        val d = detailId
+        exec.execute {
+            var changed = false
+            try {
+                Store.reload(app)
+                lastRefresh = System.currentTimeMillis()
+                changed = Store.signature() != before
+                if (changed && d > 0) {
+                    try { Store.logs[d] = Api.logs(app, d); if (Store.contact(d)?.unread ?: 0 > 0) Api.markRead(app, d) } catch (e: Exception) {}
+                }
+            } catch (e: Exception) { }
+            runOnUiThread {
+                quietBusy = false
+                if (!changed || isFinishing) return@runOnUiThread
+                if (tab == 2 && detailId < 0 && !teamOpen && listBox != null) refreshList() else render()
+            }
         }
     }
 
@@ -314,10 +362,11 @@ class MainActivity : Activity() {
         if (detailId >= 0) { showDetail(detailId); return }
         if (teamOpen) { showTeam(); return }
         when (tab) {
-            0 -> showPipeline()
-            1 -> showContacts()
-            2 -> showAgenda()
-            3 -> showTemplates()
+            0 -> showInbox()
+            1 -> showPipeline()
+            2 -> showContacts()
+            3 -> showAgenda()
+            4 -> showTemplates()
             else -> showSummary()
         }
     }
@@ -506,6 +555,81 @@ class MainActivity : Activity() {
     }
 
     // =========================================================
+    // Mensajes (bandeja en tiempo real)
+    // =========================================================
+    private fun showInbox() {
+        setHeader("Mensajes")
+        addAction("⟳") { refresh() }
+        val wrapChips = ownerChips()
+        val (_, box) = scrollPage()
+        wrapChips?.let { box.addView(it, lp(MATCH, WRAP).margins(b = dp(8))) }
+
+        if (Api.isClient(this)) {
+            box.addView(tv("Los mensajes los recibe el celular principal y aparecen aquí solos.", 12f, C.MUTED).apply {
+                setPadding(dp(4), 0, dp(4), dp(8))
+            })
+        } else if (!WaListener.isEnabled(this)) {
+            val cv = card()
+            cv.addView(tv("📩 Activa la recepción de mensajes", 16f, C.TEXT, true))
+            cv.addView(tv("Para que los mensajes de WhatsApp lleguen aquí en tiempo real, permite que la app lea las notificaciones de WhatsApp.", 14f, C.MUTED).apply { setPadding(0, dp(6), 0, dp(6)) })
+            cv.addView(tv("Si Android dice \"Configuración restringida\": ve a Ajustes → Apps → CRM WhatsApp → ⋮ (arriba) → Permitir configuración restringida, y vuelve a intentar.", 12f, C.ORANGE).apply { setPadding(0, 0, 0, dp(8)) })
+            cv.addView(btn("Activar ahora", C.GREEN) {
+                try { startActivity(Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")) }
+                catch (e: Exception) { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) }
+            }, lp(MATCH, WRAP))
+            box.addView(cv, lp(MATCH, WRAP).margins(b = dp(10)))
+        }
+
+        val chats = visibleContacts().filter { it.lastMsgAt > 0 }.sortedByDescending { it.lastMsgAt }
+        val unreadTotal = chats.sumOf { it.unread }
+        if (unreadTotal > 0) box.addView(tv("$unreadTotal mensaje(s) sin leer", 13f, C.TEAL, true).apply { setPadding(dp(4), 0, 0, dp(6)) })
+        if (chats.isEmpty()) {
+            box.addView(tv("Aún no llegan mensajes.\n\nCuando alguien te escriba por WhatsApp aparecerá aquí al instante. Si es nuevo, se agrega solo como cliente en la primera etapa del embudo.", 15f, C.MUTED).apply {
+                gravity = Gravity.CENTER; setPadding(dp(16), dp(40), dp(16), 0)
+            })
+        }
+        val stages = stageMap()
+        chats.forEach { c ->
+            val row = hbox().apply {
+                background = rounded(C.WHITE, dpf(12))
+                setPadding(dp(12), dp(10), dp(10), dp(10))
+                setOnClickListener { openDetail(c.id) }
+            }
+            val st = stages[c.stageId]
+            val initial = c.name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+            row.addView(tv(initial, 18f, C.WHITE, true).apply {
+                gravity = Gravity.CENTER
+                background = rounded(st?.color ?: C.TEAL, dpf(22))
+            }, lp(dp(44), dp(44)).margins(r = dp(12)))
+            val mid = vbox()
+            val top = hbox()
+            top.addView(tv(c.name, 15f, C.TEXT, true).apply { setSingleLine(); ellipsize = android.text.TextUtils.TruncateAt.END }, lp(0, WRAP, 1f))
+            top.addView(tv(Fmt.relative(c.lastMsgAt), 11f, if (c.unread > 0) C.GREEN else C.MUTED, c.unread > 0))
+            mid.addView(top)
+            val bottom = hbox()
+            bottom.addView(tv(c.lastMsg, 14f, if (c.unread > 0) C.TEXT else C.MUTED).apply {
+                maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+            }, lp(0, WRAP, 1f))
+            if (c.unread > 0) bottom.addView(tv("${c.unread}", 12f, C.WHITE, true).apply {
+                gravity = Gravity.CENTER; background = rounded(C.GREEN, dpf(11))
+                setPadding(dp(6), 0, dp(6), 0)
+            }, lp(WRAP, dp(22)).margins(l = dp(6)))
+            mid.addView(bottom)
+            val meta = (st?.name ?: "") + if (isAdmin && c.ownerName.isNotEmpty()) "  ·  👤 ${c.ownerName}" else ""
+            mid.addView(tv(meta, 11f, C.MUTED))
+            row.addView(mid, lp(0, WRAP, 1f))
+            row.addView(tv("💬", 22f).apply {
+                setPadding(dp(10), dp(4), dp(2), dp(4))
+                setOnClickListener {
+                    Wa.open(this@MainActivity, c.phone, null)
+                    exec.execute { try { Api.markRead(app, c.id) } catch (e: Exception) {} }
+                }
+            })
+            box.addView(row, lp(MATCH, WRAP).margins(b = dp(6)))
+        }
+    }
+
+    // =========================================================
     // Embudo (kanban)
     // =========================================================
     private fun showPipeline() {
@@ -554,7 +678,8 @@ class MainActivity : Activity() {
     private fun kanbanCard(c: Contact, stages: List<Stage>, idx: Int): View {
         val cv = card()
         cv.addView(tv(c.name, 15f, C.TEXT, true))
-        cv.addView(tv(c.phone, 13f, C.MUTED))
+        cv.addView(tv(c.phone.ifEmpty { "Sin número" }, 13f, C.MUTED))
+        if (c.unread > 0) cv.addView(chip("📩 ${c.unread} sin leer: " + c.lastMsg.take(40), C.GREEN, true), lp(WRAP, WRAP).margins(t = dp(4)))
         if (isAdmin && c.ownerName.isNotEmpty()) cv.addView(tv("👤 " + c.ownerName, 12f, C.TEAL))
         val tags = c.tagList()
         if (tags.isNotEmpty()) {
@@ -771,7 +896,7 @@ class MainActivity : Activity() {
             background = rounded(st?.color ?: C.TEAL, dpf(21))
         }, lp(dp(42), dp(42)).margins(r = dp(12)))
         val mid = vbox()
-        mid.addView(tv(c.name, 15f, C.TEXT, true))
+        mid.addView(tv(c.name + if (c.unread > 0) "  📩${c.unread}" else "", 15f, if (c.unread > 0) C.TEAL else C.TEXT, true))
         val sub = buildString {
             append(c.phone)
             if (st != null) append("  ·  ").append(st.name)
@@ -892,7 +1017,12 @@ class MainActivity : Activity() {
         teamOpen = false
         detailId = id
         render()
-        task({ Api.logs(app, id) }) { list ->
+        val hadUnread = (Store.contact(id)?.unread ?: 0) > 0
+        task({
+            val l = Api.logs(app, id)
+            if (hadUnread) { Api.markRead(app, id); Store.reload(app) }
+            l
+        }) { list ->
             Store.logs[id] = list
             if (detailId == id) render()
         }
@@ -998,7 +1128,7 @@ class MainActivity : Activity() {
             logs.isEmpty() -> hist.addView(tv("Sin actividad todavía", 13f, C.MUTED).apply { setPadding(0, dp(6), 0, 0) })
         }
         logs?.take(150)?.forEach { l ->
-            val icon = when (l.kind) { "wa" -> "💬"; "etapa" -> "➜"; "llamada" -> "📞"; "seguimiento" -> "⏰"; else -> "📝" }
+            val icon = when (l.kind) { "wa" -> "💬"; "recibido" -> "📩"; "etapa" -> "➜"; "llamada" -> "📞"; "seguimiento" -> "⏰"; else -> "📝" }
             val r = vbox().apply { setPadding(0, dp(8), 0, dp(8)) }
             r.addView(tv("$icon  ${l.text}", 14f))
             val who = if (l.userName.isNotEmpty()) "  ·  ${l.userName}" else ""
@@ -1266,6 +1396,25 @@ class MainActivity : Activity() {
         box.addView(tv("Los administradores ven a todos los clientes, asignan contactos, editan etapas y plantillas y manejan el equipo. Los agentes solo ven los clientes que tienen asignados.", 13f, C.MUTED).apply {
             setPadding(dp(4), 0, dp(4), dp(10))
         })
+        if (!Api.isClient(this)) {
+            val lc = card()
+            lc.addView(tv("CHATS NUEVOS DE WHATSAPP SE ASIGNAN A", 12f, C.MUTED, true))
+            val opts = mutableListOf<Pair<Long, String>>(0L to "Administrador principal", -1L to "Repartir entre agentes (por turno)")
+            Store.users.filter { it.active }.forEach { opts.add(it.id to it.name) }
+            val cur = Prefs.leadOwner(this)
+            val sp = Spinner(this).apply {
+                adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, opts.map { it.second })
+                setSelection(opts.indexOfFirst { it.first == cur }.coerceAtLeast(0))
+                onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                    override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                        Prefs.setLeadOwner(this@MainActivity, opts[pos].first)
+                    }
+                    override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                }
+            }
+            lc.addView(sp)
+            box.addView(lc, lp(MATCH, WRAP).margins(b = dp(10)))
+        }
         Store.users.forEach { u ->
             val cv = card()
             val r = hbox()

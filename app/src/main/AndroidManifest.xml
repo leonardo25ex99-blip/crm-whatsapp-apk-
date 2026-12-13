@@ -54,6 +54,16 @@
         </activity>
 
         <service
+            android:name=".WaListener"
+            android:exported="true"
+            android:label="CRM WhatsApp: mensajes"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <service
             android:name=".ServerService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
